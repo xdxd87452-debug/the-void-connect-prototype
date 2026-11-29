@@ -316,6 +316,8 @@ test('B. refund after invoice issue creates an adjustment and reduces amount due
 
   markInvoicePaid(state, invoice.id);
   assert.equal(invoice.paidAmountMinor, '7000', 'only the reduced amount is collected');
+  assert.equal(assessment.commissionStatus, 'PAID', 'the adjusted invoice settles the remaining commission');
+  assert.equal(getAssessmentLines(state, assessment.id)[0].cumulativeCommissionReversedMinor, '3000');
   const journal = state.ledgerJournals.find(
     (j) => j.orderId === invoice.id && j.memo.includes('invoice payment'),
   );

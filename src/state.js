@@ -1171,7 +1171,11 @@ export function markInvoicePaid(state, invoiceId) {
   invoice.paidAmountMinor = amountDue.toString();
   invoice.assessmentIds.forEach((id) => {
     const assessment = byId(state.commissionAssessments, id);
-    if (assessment && ['INVOICED', 'ACCRUED'].includes(assessment.commissionStatus)) {
+    // A refund can move a billed assessment to PARTIALLY_REVERSED while its
+    // adjusted invoice is still open. Settling that invoice collects the
+    // remaining balance, so the parent assessment becomes PAID. Historical
+    // reversal amounts stay on the assessment lines and are never rewritten.
+    if (assessment && ['INVOICED', 'ACCRUED', 'PARTIALLY_REVERSED'].includes(assessment.commissionStatus)) {
       assessment.commissionStatus = 'PAID';
     }
   });
