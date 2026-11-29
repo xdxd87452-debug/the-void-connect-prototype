@@ -734,7 +734,7 @@ export function createSeedState() {
       mark: 'SIMULATED_DEMO_ONLY',
       postings: [
         { account: 'Merchant Commission Receivable', side: 'DEBIT', amountMinor: '3333' },
-        { account: 'Void Commission Accrued', side: 'CREDIT', amountMinor: '3333' },
+        { account: 'Void Commission Revenue', side: 'CREDIT', amountMinor: '3333' },
       ],
     },
     {

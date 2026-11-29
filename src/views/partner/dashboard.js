@@ -21,7 +21,7 @@ export function render(ctx) {
       </div>
       <div class="grid grid--3" style="margin-bottom:16px">
         ${metric('Mode 2 commission accrued', money(state, m.mode2Accrued), 'Merchant-confirmed, uninvoiced receivable')}
-        ${metric('Mode 2 commission invoiced / owed', money(state, m.mode2Invoiced), 'Invoiced or paid commissions')}
+        ${metric('Mode 2 commission invoiced / owed', money(state, m.mode2Invoiced), 'Open amount due + collected invoices')}
         ${metric('Payment modes', `${m.mode1Count} split / ${m.mode2Count} direct`, 'Both modes support CART and Quick Charge')}
       </div>
 

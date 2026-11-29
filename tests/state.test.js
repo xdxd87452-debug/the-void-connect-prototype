@@ -12,6 +12,7 @@ import { createSeedState } from '../src/mock-data.js';
 import {
   byId,
   computeAdminMetrics,
+  computePartnerMetrics,
   createDraftOrder,
   executeRefund,
   generateInvoice,
@@ -73,6 +74,17 @@ function refundLine(state, paymentId, cashRefundMinor) {
       commissionableBaseRefundMinor: cashRefundMinor,
     }],
   });
+}
+
+function accountTotal(state, account, side, orderIds = null) {
+  const allowed = orderIds ? new Set(orderIds) : null;
+  return sumMoney(
+    state.ledgerJournals
+      .filter((journal) => !allowed || allowed.has(journal.orderId))
+      .flatMap((journal) => journal.postings)
+      .filter((posting) => posting.account === account && posting.side === side)
+      .map((posting) => posting.amountMinor),
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -337,7 +349,7 @@ test('C. refund after invoice payment creates a merchant credit note and balance
   const credits = sumMoney(creditJournal.postings.filter((p) => p.side === 'CREDIT').map((p) => p.amountMinor));
   assert.equal(debits, '3000');
   assert.equal(credits, '3000');
-  assert.ok(creditJournal.postings.some((p) => p.side === 'DEBIT' && p.account.includes('Void Commission Income')));
+  assert.ok(creditJournal.postings.some((p) => p.side === 'DEBIT' && p.account.includes('Void Commission Revenue')));
   assert.ok(creditJournal.postings.some((p) => p.side === 'CREDIT' && p.account.includes('Merchant Credit Balance')));
 
   const metrics = computeAdminMetrics(state);
@@ -358,6 +370,168 @@ test('C. refund after invoice payment creates a merchant credit note and balance
 
   markInvoicePaid(state, secondInvoice.id);
   assert.equal(secondInvoice.paidAmountMinor, '2000');
+});
+
+test('Mode 2 customer refunds post no Void customer-cash clearing movement', () => {
+  const state = createSeedState();
+  const { payment } = createMode2Transaction(state, { intentKey: 'mode2-off-platform-refund' });
+  const result = refundLine(state, payment.id, '40000');
+
+  assert.equal(result.refund.refundChannel, 'MERCHANT_OFF_PLATFORM');
+  assert.equal(result.refund.refundSettlement, 'MERCHANT_CONFIRMED');
+  assert.ok(result.refundJournal, 'the commission reversal is journaled');
+  assert.equal(
+    result.refundJournal.postings.some(
+      (p) => /Payment Clearing|Refund Payable|Simulated Bank/.test(p.account),
+    ),
+    false,
+    'Mode 2 customer cash is settled merchant-to-customer off-platform',
+  );
+  assert.equal(accountTotal(state, 'Merchant Commission Receivable', 'CREDIT'), '4000');
+});
+
+test('one Mode 2 commission reversal produces exactly one revenue-reversal entry', () => {
+  const state = createSeedState();
+  const { payment } = createMode2Transaction(state, { intentKey: 'mode2-single-reversal' });
+  refundLine(state, payment.id, '40000');
+
+  const reversals = state.ledgerJournals
+    .flatMap((journal) => journal.postings)
+    .filter((posting) => posting.account === 'Void Commission Revenue (reversal)');
+  assert.equal(reversals.length, 1);
+  assert.equal(reversals[0].side, 'DEBIT');
+  assert.equal(reversals[0].amountMinor, '4000');
+});
+
+test('Mode 2 refund reduces the commission receivable before invoice payment', () => {
+  const state = createSeedState();
+  const { order, assessment, payment } = createMode2Transaction(state, {
+    intentKey: 'mode2-receivable-before-invoice',
+  });
+  refundLine(state, payment.id, '40000');
+
+  const related = [order.id];
+  const receivableDebits = accountTotal(state, 'Merchant Commission Receivable', 'DEBIT', related);
+  const receivableCredits = accountTotal(state, 'Merchant Commission Receivable', 'CREDIT', related);
+  assert.equal(receivableDebits, '10000');
+  assert.equal(receivableCredits, '4000');
+  assert.equal(
+    (BigInt(receivableDebits) - BigInt(receivableCredits)).toString(),
+    '6000',
+    'only the remaining commission is still receivable',
+  );
+
+  const invoice = generateInvoice(state, 'biz-kanso', [assessment.id]);
+  assert.equal(invoice.amountDueMinor, '6000');
+  assert.equal(
+    accountTotal(state, 'Merchant Commission Receivable', 'CREDIT', related),
+    '4000',
+    'invoice issuance does not duplicate the refund credit',
+  );
+});
+
+test('paid-invoice refund creates one merchant credit liability and reconciles journals', () => {
+  const state = createSeedState();
+  const first = createMode2Transaction(state, { intentKey: 'mode2-paid-refund-reconcile' });
+  const invoice = generateInvoice(state, 'biz-kanso', [first.assessment.id]);
+  markInvoicePaid(state, invoice.id);
+  const result = refundLine(state, first.payment.id, '30000');
+  const creditNote = result.creditNote;
+
+  assert.equal(state.merchantCreditNotes.length, 1);
+  assert.equal(creditNote.status, 'OPEN');
+  assert.equal(creditNote.amountMinor, '3000');
+
+  const related = [first.order.id, invoice.id, creditNote.id];
+  const receivableDebits = accountTotal(state, 'Merchant Commission Receivable', 'DEBIT', related);
+  const receivableCredits = accountTotal(state, 'Merchant Commission Receivable', 'CREDIT', related);
+  assert.equal(receivableDebits, '10000');
+  assert.equal(receivableCredits, '10000', 'the paid invoice cleared the receivable');
+
+  const revenueCredits = accountTotal(state, 'Void Commission Revenue', 'CREDIT', related);
+  const revenueReversals = accountTotal(state, 'Void Commission Revenue (reversal)', 'DEBIT', related);
+  assert.equal(revenueCredits, '10000');
+  assert.equal(revenueReversals, '3000');
+  assert.equal(
+    (BigInt(revenueCredits) - BigInt(revenueReversals)).toString(),
+    '7000',
+    'net commission revenue after the refund',
+  );
+
+  const creditLiability = accountTotal(state, 'Merchant Credit Balance (simulated)', 'CREDIT', related);
+  const bankReceipt = accountTotal(state, 'Simulated Bank / Cash', 'DEBIT', related);
+  assert.equal(creditLiability, '3000');
+  assert.equal(bankReceipt, '10000');
+  assert.equal(
+    BigInt(bankReceipt),
+    BigInt(revenueCredits) - BigInt(revenueReversals) + BigInt(creditLiability),
+    'assets reconcile to net revenue plus the merchant credit liability',
+  );
+
+  const reversals = state.ledgerJournals
+    .flatMap((journal) => journal.postings)
+    .filter((posting) => posting.account === 'Void Commission Revenue (reversal)');
+  assert.equal(reversals.length, 1, 'the credit note is the only revenue reversal');
+});
+
+test('partially reversed uninvoiced commission remains in Admin accrued reporting', () => {
+  const state = createSeedState();
+  const { assessment, payment } = createMode2Transaction(state, {
+    intentKey: 'mode2-admin-accrued-partial',
+  });
+  refundLine(state, payment.id, '40000');
+
+  const beforeInvoice = computeAdminMetrics(state);
+  assert.equal(beforeInvoice.commissionAccrued, '9333', 'seed 3,333 + remaining 6,000');
+  assert.equal(beforeInvoice.outstandingReceivables, '9333');
+
+  generateInvoice(state, 'biz-kanso', [assessment.id]);
+  const afterInvoice = computeAdminMetrics(state);
+  assert.equal(afterInvoice.commissionAccrued, '3333', 'invoiced commission is no longer accrued');
+  assert.equal(afterInvoice.outstandingReceivables, '9333', 'the open invoice remains receivable');
+});
+
+test('adjusted invoices remain visible in Partner invoiced reporting', () => {
+  const state = createSeedState();
+  const first = createMode2Transaction(state, { intentKey: 'mode2-partner-adjusted' });
+  const invoice = generateInvoice(state, 'biz-kanso', [first.assessment.id]);
+  refundLine(state, first.payment.id, '30000');
+
+  assert.equal(byId(state.commissionAssessments, first.assessment.id).commissionStatus, 'PARTIALLY_REVERSED');
+  assert.equal(computePartnerMetrics(state, 'biz-kanso').mode2Invoiced, '7000');
+
+  markInvoicePaid(state, invoice.id);
+  assert.equal(computePartnerMetrics(state, 'biz-kanso').mode2Invoiced, '7000');
+});
+
+test('merchant credits cannot offset another business invoice', () => {
+  const state = createSeedState();
+  const first = createMode2Transaction(state, { intentKey: 'mode2-credit-isolation-paid' });
+  const paidInvoice = generateInvoice(state, 'biz-kanso', [first.assessment.id]);
+  markInvoicePaid(state, paidInvoice.id);
+  const result = refundLine(state, first.payment.id, '30000');
+  assert.equal(result.creditNote.amountMinor, '3000');
+
+  const other = createMode2Transaction(state, {
+    intentKey: 'mode2-credit-isolation-other',
+    businessId: 'biz-northstar',
+    amountMinor: '50000',
+  });
+  const otherInvoice = generateInvoice(state, 'biz-northstar', ['assessment-242', other.assessment.id]);
+
+  assert.equal(otherInvoice.creditAppliedMinor, '0');
+  assert.equal(otherInvoice.totalCommissionMinor, '8333');
+  assert.equal(otherInvoice.amountDueMinor, '8333');
+  assert.equal(result.creditNote.status, 'OPEN', 'the Kanso credit remains available');
+
+  const metrics = computeAdminMetrics(state);
+  assert.equal(metrics.merchantCreditBalance, '3000');
+  assert.equal(metrics.grossReceivables, '8333');
+  assert.equal(
+    metrics.outstandingReceivables,
+    '8333',
+    'the Kanso credit cannot cancel Northstar debt',
+  );
 });
 
 /* ------------------------------------------------------------------ */

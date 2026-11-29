@@ -25,8 +25,13 @@ export function render(ctx) {
         ${metric('Commission received (PAID)', money(state, m.commissionReceived), 'Void actually collected', 'success')}
         ${metric('Awaiting split settlement', money(state, m.commissionAwaitingSplit), 'VOID allocations not settled', 'warning')}
       </div>
+      <div class="grid grid--3" style="margin-bottom:16px">
+        ${metric('Gross merchant receivables', money(state, m.grossReceivables), 'Before applying merchant credits')}
+        ${metric('Open merchant credit balances', money(state, m.merchantCreditBalance), 'Same-business credit only', m.merchantCreditBalance !== '0' ? 'warning' : '')}
+        ${metric('Commission reversed', money(state, m.commissionReversed), 'Mode 2 refunds to date', m.commissionReversed !== '0' ? 'warning' : '')}
+      </div>
       <div class="grid grid--3">
-        ${metric('Outstanding merchant receivables', money(state, m.outstandingReceivables), 'Accrued + invoiced commissions')}
+        ${metric('Outstanding merchant receivables', money(state, m.outstandingReceivables), 'Net per business, after credits')}
         ${metric('Allocations requiring reconciliation', String(m.reconciliationCount), 'Failed or ambiguous splits', m.reconciliationCount ? 'warning' : '')}
         ${metric('Simulated ledger journals', String(state.ledgerJournals.length), 'All marked SIMULATED_DEMO_ONLY', 'accent')}
       </div>

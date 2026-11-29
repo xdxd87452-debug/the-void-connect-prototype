@@ -108,7 +108,7 @@ The app boots from an empty LocalStorage into deterministic seed data. Use **↺
 - **Transactions** — filterable ledger with every status shown independently and receipt inspection.
 
 ### Void Admin (`#/admin/...`)
-- **Overview** — platform metrics including commission received vs accrued, awaiting split settlement, outstanding receivables, and reconciliation count.
+- **Overview** — platform metrics including commission received vs accrued, gross and per-business net receivables, open merchant credit balances, reversed commission, awaiting split settlement, and reconciliation count.
 - **Businesses** — approve/reject applications, suspend/reactivate (immediately changes Member Explore while preserving history), directory and commission-category assignment, partner overrides.
 - **Memberships** — Core/Plus benefits and offer config (including `quickChargeEligible`), member/card/QR lifecycle controls.
 - **Financials & Refunds** — orders, allocations with failure reasons and reconciliation resolution, disputes, balanced simulated journals, and full/partial refunds across selected assessment lines, including invoice adjustments and merchant credit notes.
@@ -121,7 +121,7 @@ Use the top-bar role switcher to swap the **entire navigation and layout**; role
 ## 4. Verification performed
 
 - `npm install` — clean install, 0 vulnerabilities.
-- `npm test` — 26/26 passing across `tests/calculator.test.js` (13 tests) and `tests/state.test.js` (13 tests): all required split examples, `MAX_SAFE_INTEGER` BigInt formatting, rate precedence and bounds, mixed-category aggregation, perk gating, multi-step refunds, expired/date-invalid entitlement, POS card/QR gating, exact-amount allocation reconciliation, remaining-commission Mode 2 invoicing, invoice adjustments, merchant credit notes, balanced invoice-payment/credit journals, multi-line refund reconciliation, draft retry preservation, and Mode 1 vs Mode 2 receivable metrics.
+- `npm test` — 33/33 passing across `tests/calculator.test.js` (13 tests) and `tests/state.test.js` (20 tests): all required split examples, `MAX_SAFE_INTEGER` BigInt formatting, rate precedence and bounds, mixed-category aggregation, perk gating, multi-step refunds, expired/date-invalid entitlement, POS card/QR gating, exact-amount allocation reconciliation, remaining-commission Mode 2 invoicing, invoice adjustments, merchant credit notes, balanced invoice-payment/credit journals, Mode 2 off-platform customer refunds, single revenue reversal per refund, receivable reduction before invoice payment, merchant credit isolation, multi-line refund reconciliation, draft retry preservation, and Admin/Partner receivable reporting.
 - `npm run build` — clean Vite production build, no warnings or errors.
 - Browser smoke verification (Chromium): role switching and full nav swap, persona/business switching, production-boundaries disclosure, Explore search/filter, onboarding, card flip + QR regeneration + card revocation, cart checkout with offer/discounts and Mode 1 failed allocation, receipts, activity statuses, Mode 2 Quick Charge with partner-override rate snapshot and merchant confirmation, partner verification presets, partner suspension/reactivation visible in Explore, allocation reconciliation, full refund via UI, invoice generation/mark-paid, LocalStorage reload persistence, Reset Demo Data, browser Back/Forward, and mobile layout in a 390px viewport.
 - A domain-level integration script also verified mixed-category aggregation, failed-attempt retry without duplicate orders/payments/assessments, idempotent duplicate submit, Mode 2 no-allocation rule, multi-line partial refunds, invoice lifecycle, persistence, and reset.
@@ -139,8 +139,19 @@ Use the top-bar role switcher to swap the **entire navigation and layout**; role
 - A partial refund before invoicing leaves the assessment `PARTIALLY_REVERSED` but invoiceable for its remaining net commission; the invoice bills the remaining amount, never the original gross.
 - A refund after an unpaid invoice is issued creates an `invoiceAdjustments` credit line and reduces `amountDueMinor` while preserving the original billed total. The invoice status becomes `ADJUSTED`.
 - A refund after an invoice is paid never mutates the historical paid invoice. It creates an open `merchantCreditNotes` balance backed by a balanced `SIMULATED_DEMO_ONLY` journal (debit commission reversal, credit merchant credit balance).
-- Open merchant credits are applied automatically to the next invoice for that business and are netted from outstanding receivables. Collected commission (`commissionReceived`) and reversed commission (`commissionReversed`) are reported separately.
+- Open merchant credits are applied automatically to the next invoice for that business. Platform receivables are netted **per business**, so one merchant's credit cannot cancel another merchant's debt. Collected commission (`commissionReceived`) and reversed commission (`commissionReversed`) are reported separately.
 - Partially reversed Mode 2 assessments remain visible in outstanding receivables; fully reversed assessments do not. No invoice can collect its original gross after an adjustment.
+
+### Final Mode 2 accounting and reporting correction
+- Mode 2 customer cash is merchant-to-customer and off-platform. A Mode 2 refund records `refundChannel: MERCHANT_OFF_PLATFORM` / `refundSettlement: MERCHANT_CONFIRMED` and posts **no** Void `Payment Clearing (simulated)`, `Refund Payable (simulated)`, or `Simulated Bank / Cash` movement. Mode 1 provider-refund simulation keeps its separate clearing entry.
+- Illustrative Mode 2 journal mapping:
+  - Accrual: debit `Merchant Commission Receivable`, credit `Void Commission Revenue`.
+  - Reversal before invoice payment: debit `Void Commission Revenue (reversal)`, credit `Merchant Commission Receivable`.
+  - Reversal after invoice payment: debit `Void Commission Revenue (reversal)`, credit `Merchant Credit Balance (simulated)`.
+- Each refund produces exactly one commission revenue reversal. For an unpaid invoice, only the adjusted portion reduces the receivable; any excess becomes a merchant credit note instead of a second reversal. The credit-note journal is the sole reversal for a paid-invoice refund.
+- `invoiceAdjustments` and `merchantCreditNotes` both carry the `refundId`; the adjustment and credit note reference their journal. Every journal remains balanced under the `SIMULATED_DEMO_ONLY` mark.
+- Admin `commissionAccrued` includes uninvoiced `ACCRUED` and `PARTIALLY_REVERSED` Mode 2 commission at its remaining amount, and excludes invoiced/paid amounts. Admin also exposes `grossReceivables` and `merchantCreditBalance` alongside the per-business net `outstandingReceivables`.
+- Partner `mode2Invoiced` is derived from linked invoice records (`amountDueMinor` for open invoices, collected amount for paid invoices), so an `ADJUSTED` invoice stays visible even when its assessment is `PARTIALLY_REVERSED`.
 
 ### Honest limitations / not verified
 - No real payment processor, bank settlement, auth, RLS, webhook, or cryptographic QR verification exists by design.
