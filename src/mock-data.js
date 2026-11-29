@@ -708,6 +708,8 @@ export function createSeedState() {
   ];
 
   const merchantInvoices = [];
+  const invoiceAdjustments = [];
+  const merchantCreditNotes = [];
   const refunds = [];
   const refundLineAllocations = [];
 
@@ -789,6 +791,8 @@ export function createSeedState() {
     commissionAssessments,
     commissionAssessmentLines,
     merchantInvoices,
+    invoiceAdjustments,
+    merchantCreditNotes,
     refunds,
     refundLineAllocations,
     ledgerJournals,

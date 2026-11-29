@@ -6,6 +6,7 @@ const TONES = {
   PENDING: 'warning', AWAITING_PAYMENT: 'warning', PROCESSING: 'warning',
   MERCHANT_CONFIRMED: 'warning', ACCRUED: 'warning', INVOICED: 'warning',
   PARTIALLY_REFUNDED: 'warning', PARTIALLY_REVERSED: 'warning', DRAFT: 'neutral',
+  ADJUSTED: 'warning', CREDITED: 'info', APPLIED: 'success', OPEN: 'warning',
   RECONCILIATION_REQUIRED: 'danger', FAILED: 'danger', CANCELLED: 'danger',
   EXPIRED: 'danger', REVOKED: 'danger', REJECTED: 'danger', DISPUTED: 'danger',
   REFUNDED: 'danger', REVERSED: 'danger', UNVERIFIED: 'neutral',

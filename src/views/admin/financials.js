@@ -5,6 +5,7 @@ import {
   byId,
   executeRefund,
   flagDispute,
+  getAssessmentCommissionSummary,
   getAssessmentForOrder,
   getAssessmentLines,
   getBusiness,
@@ -31,6 +32,7 @@ function ordersMarkup(ctx) {
           ${state.orders.slice().reverse().map((order) => {
             const payment = getPaymentForOrder(state, order.id);
             const assessment = getAssessmentForOrder(state, order.id);
+            const summary = assessment ? getAssessmentCommissionSummary(state, assessment) : null;
             return `
               <tr>
                 <td class="tabular">${esc(order.displayId)}<div class="mini-label">${esc(order.orderKind.replace('_', ' '))}</div></td>
@@ -38,7 +40,7 @@ function ordersMarkup(ctx) {
                 <td class="num tabular">${money(state, order.customerPayableMinor)}</td>
                 <td>${statusBadge(order.orderStatus)}</td>
                 <td>${payment ? `<div class="row" style="gap:4px">${statusBadge(payment.paymentStatus)}${statusBadge(payment.verificationLevel)}</div><div class="mini-label">fee ${money(state, payment.providerFeeMinor)} · ${esc(payment.providerFeeBearer)}</div>` : '—'}</td>
-                <td>${assessment ? `${statusBadge(assessment.commissionStatus)}<div class="mini-label tabular">${money(state, assessment.commissionMinor)}</div>` : '—'}</td>
+                <td>${assessment ? `${statusBadge(assessment.commissionStatus)}<div class="mini-label tabular">remaining ${money(state, summary.remainingCommissionMinor)}</div>${moneyToBigInt(summary.reversedCommissionMinor) > 0n ? `<div class="mini-label tabular">reversed ${money(state, summary.reversedCommissionMinor)}</div>` : ''}` : '—'}</td>
                 <td>
                   <div class="row" style="gap:5px">
                     <button class="button button--ghost button--small" type="button" data-action="receipt" data-id="${esc(order.id)}">Receipt</button>

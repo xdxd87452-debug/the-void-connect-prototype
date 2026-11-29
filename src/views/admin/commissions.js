@@ -3,7 +3,9 @@ import { statusBadge } from '../../components/status-badges.js';
 import {
   byId,
   generateInvoice,
+  getAssessmentCommissionSummary,
   getBusiness,
+  getOpenMerchantCreditBalance,
   isAssessmentInvoiceable,
   markInvoicePaid,
   setGlobalDefaultRate,
@@ -11,19 +13,20 @@ import {
   updateCommissionCategory,
 } from '../../state.js';
 import { money, pageHead, rateBadge } from '../shared.js';
-import { resolveCommissionRate } from '../../calculator.js';
+import { moneyToBigInt, resolveCommissionRate } from '../../calculator.js';
 
 let invoiceBusinessId = null;
 
 export function render(ctx) {
   const { state } = ctx;
   if (!invoiceBusinessId) invoiceBusinessId = state.activeBusinessId ?? state.businesses[0]?.id ?? null;
-  // Strict invoice eligibility is shared with generateInvoice(): Mode 2,
-  // ACCRUED, uninvoiced, no commission reversal. No already-invoiced or Mode 1
-  // assessment can be selected twice.
-  const accrued = state.commissionAssessments.filter(
-    (a) => a.businessId === invoiceBusinessId && isAssessmentInvoiceable(state, a),
+  // Invoice eligibility is shared with generateInvoice(): Mode 2 with any net
+  // commission remaining (ACCRUED or PARTIALLY_REVERSED), uninvoiced. No
+  // already-invoiced or Mode 1 assessment can be selected twice.
+  const invoiceable = state.commissionAssessments.filter(
+    (a) => a.businessId === invoiceBusinessId && isAssessmentInvoiceable(state, a, invoiceBusinessId),
   );
+  const openCreditBalance = getOpenMerchantCreditBalance(state, invoiceBusinessId);
 
   return `
     <section class="page">
@@ -114,20 +117,27 @@ export function render(ctx) {
         </div>
         <div class="panel__body">
           <div class="stack">
-            ${accrued.length ? `
+            ${openCreditBalance !== '0' ? `
+              <div class="notice notice--info">
+                <strong>Merchant credit available: ${money(state, openCreditBalance)}</strong>
+                <span>Open credit notes are applied automatically to the next invoice for this business.</span>
+              </div>
+            ` : ''}
+            ${invoiceable.length ? `
               <div class="table-wrap">
                 <table class="data-table">
-                  <thead><tr><th>Select</th><th>Order</th><th>Source</th><th>Commission</th><th>Status</th></tr></thead>
+                  <thead><tr><th>Select</th><th>Order</th><th>Source</th><th>Remaining commission</th><th>Status</th></tr></thead>
                   <tbody>
-                    ${accrued.map((a) => {
+                    ${invoiceable.map((a) => {
                       const order = state.orders.find((o) => o.id === a.orderId);
                       const payment = state.payments.find((p) => p.id === a.paymentId);
+                      const summary = getAssessmentCommissionSummary(state, a);
                       return `
                         <tr>
                           <td><label class="checkbox"><input type="checkbox" name="assessment-${esc(a.id)}" checked /><span class="mini-label">select</span></label></td>
                           <td class="tabular">${esc(order?.displayId ?? a.orderId)}</td>
                           <td>${payment ? statusBadge(payment.paymentMode) : '—'}</td>
-                          <td class="num tabular">${money(state, a.commissionMinor)}</td>
+                          <td class="num tabular">${money(state, summary.remainingCommissionMinor)}${moneyToBigInt(summary.reversedCommissionMinor) > 0n ? `<div class="mini-label">reversed ${money(state, summary.reversedCommissionMinor)}</div>` : ''}</td>
                           <td>${statusBadge(a.commissionStatus)}</td>
                         </tr>
                       `;
@@ -136,27 +146,55 @@ export function render(ctx) {
                 </table>
               </div>
               <div><button class="button button--primary" type="button" data-action="generate-invoice">Generate invoice</button></div>
-            ` : '<p class="muted">No accrued assessments for this business.</p>'}
+            ` : '<p class="muted">No invoiceable assessments for this business.</p>'}
             <div class="divider"></div>
             <h3 class="panel__title">Issued invoices</h3>
             ${state.merchantInvoices.length ? `
               <div class="table-wrap">
                 <table class="data-table">
-                  <thead><tr><th>Invoice</th><th>Business</th><th class="num">Total commission</th><th>Status</th><th></th></tr></thead>
+                  <thead><tr><th>Invoice</th><th>Business</th><th class="num">Billed</th><th class="num">Adjustments</th><th class="num">Amount due</th><th>Status</th><th></th></tr></thead>
                   <tbody>
-                    ${state.merchantInvoices.map((inv) => `
+                    ${state.merchantInvoices.map((inv) => {
+                      const adjustments = moneyToBigInt(inv.adjustmentsMinor ?? '0');
+                      const creditApplied = moneyToBigInt(inv.creditAppliedMinor ?? '0');
+                      const amountDue = moneyToBigInt(inv.amountDueMinor ?? inv.totalCommissionMinor);
+                      const payable = ['ISSUED', 'ADJUSTED'].includes(inv.invoiceStatus) && amountDue > 0n;
+                      return `
+                        <tr>
+                          <td class="tabular">${esc(inv.invoiceNumber)}</td>
+                          <td>${esc(getBusiness(state, inv.businessId)?.name ?? '—')}</td>
+                          <td class="num tabular">${money(state, inv.totalCommissionMinor)}</td>
+                          <td class="num tabular">${adjustments + creditApplied > 0n ? money(state, (adjustments + creditApplied).toString()) : '—'}</td>
+                          <td class="num tabular">${money(state, amountDue.toString())}</td>
+                          <td>${statusBadge(inv.invoiceStatus)}</td>
+                          <td>${payable ? `<button class="button button--small" type="button" data-action="pay-invoice" data-id="${esc(inv.id)}">Mark paid</button>` : ''}</td>
+                        </tr>
+                      `;
+                    }).join('')}
+                  </tbody>
+                </table>
+              </div>
+            ` : '<p class="muted">No invoices generated.</p>'}
+            ${(state.merchantCreditNotes ?? []).length ? `
+              <div class="divider"></div>
+              <h3 class="panel__title">Merchant credit notes</h3>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>Credit</th><th>Invoice</th><th class="num">Amount</th><th class="num">Remaining</th><th>Status</th></tr></thead>
+                  <tbody>
+                    ${state.merchantCreditNotes.map((note) => `
                       <tr>
-                        <td class="tabular">${esc(inv.invoiceNumber)}</td>
-                        <td>${esc(getBusiness(state, inv.businessId)?.name ?? '—')}</td>
-                        <td class="num tabular">${money(state, inv.totalCommissionMinor)}</td>
-                        <td>${statusBadge(inv.invoiceStatus)}</td>
-                        <td>${inv.invoiceStatus !== 'PAID' ? `<button class="button button--small" type="button" data-action="pay-invoice" data-id="${esc(inv.id)}">Mark paid</button>` : ''}</td>
+                        <td class="tabular">${esc(note.id)}</td>
+                        <td class="tabular">${esc(byId(state.merchantInvoices, note.invoiceId)?.invoiceNumber ?? note.invoiceId)}</td>
+                        <td class="num tabular">${money(state, note.amountMinor)}</td>
+                        <td class="num tabular">${money(state, note.remainingAmountMinor)}</td>
+                        <td>${statusBadge(note.status)}</td>
                       </tr>
                     `).join('')}
                   </tbody>
                 </table>
               </div>
-            ` : '<p class="muted">No invoices generated.</p>'}
+            ` : ''}
           </div>
         </div>
       </div>

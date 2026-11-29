@@ -34,6 +34,47 @@ import {
   verificationSnapshot,
 } from '../src/state.js';
 
+function createMode2Transaction(state, {
+  intentKey,
+  amountMinor = '100000',
+  rateBps = '1000',
+  businessId = 'biz-kanso',
+} = {}) {
+  const lines = [
+    quoteCartLine({
+      itemNameSnapshot: 'Mode 2 test item',
+      quantity: '1',
+      unitPriceMinor: amountMinor,
+      rateBpsSnapshot: rateBps,
+      rateSourceSnapshot: 'GLOBAL_DEFAULT',
+    }),
+  ];
+  return submitTransaction(state, {
+    intentKey,
+    orderKind: 'CART',
+    memberId: 'mem-alex',
+    businessId,
+    mode: 'MODE_2_DIRECT',
+    lines,
+    description: 'Mode 2 invoice/refund test',
+  });
+}
+
+function refundLine(state, paymentId, cashRefundMinor) {
+  const payment = byId(state.payments, paymentId);
+  const assessment = state.commissionAssessments.find((a) => a.orderId === payment.orderId);
+  const line = getAssessmentLines(state, assessment.id)[0];
+  return executeRefund(state, {
+    paymentId,
+    cashRefundMinor,
+    lineSelections: [{
+      commissionAssessmentLineId: line.id,
+      cashRefundMinor,
+      commissionableBaseRefundMinor: cashRefundMinor,
+    }],
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* 1. Membership entitlement                                            */
 /* ------------------------------------------------------------------ */
@@ -145,7 +186,7 @@ test('allocation can only be SETTLED at exactly the expected amount', () => {
 /* 4. Invoice lifecycle + ledger                                        */
 /* ------------------------------------------------------------------ */
 
-test('invoices accept only uninvoiced ACCRUED Mode 2 assessments', () => {
+test('invoices accept uninvoiced Mode 2 assessments with remaining commission', () => {
   const state = createSeedState();
   assert.equal(isAssessmentInvoiceable(state, byId(state.commissionAssessments, 'assessment-242')), true);
   assert.equal(isAssessmentInvoiceable(state, byId(state.commissionAssessments, 'assessment-241')), false);
@@ -171,13 +212,18 @@ test('invoices accept only uninvoiced ACCRUED Mode 2 assessments', () => {
     /Duplicate assessment/,
   );
 
-  // Partially reversed assessments are unavailable for invoicing.
+  // A partially reversed assessment remains invoiceable for its remaining net
+  // commission, not its original gross commission.
   const partiallyReversed = createSeedState();
   const line = getAssessmentLines(partiallyReversed, 'assessment-242')[0];
   line.cumulativeCommissionReversedMinor = '1000';
+  line.remainingCommissionMinor = '2333';
   const assessment = byId(partiallyReversed.commissionAssessments, 'assessment-242');
   assessment.commissionStatus = 'PARTIALLY_REVERSED';
-  assert.equal(isAssessmentInvoiceable(partiallyReversed, assessment), false);
+  assert.equal(isAssessmentInvoiceable(partiallyReversed, assessment), true);
+  const partialInvoice = generateInvoice(partiallyReversed, 'biz-northstar', ['assessment-242']);
+  assert.equal(partialInvoice.totalCommissionMinor, '2333');
+  assert.equal(partialInvoice.amountDueMinor, '2333');
 });
 
 test('invoice payment posts one balanced simulated journal', () => {
@@ -203,7 +249,119 @@ test('invoice payment posts one balanced simulated journal', () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* 5. Refund reconciliation across differently rated lines              */
+/* 5. Invoice/refund accounting sequences                               */
+/* ------------------------------------------------------------------ */
+
+test('A. partial refund before invoice bills only the remaining Mode 2 commission', () => {
+  const state = createSeedState();
+  const { assessment, payment } = createMode2Transaction(state, {
+    intentKey: 'mode2-refund-before-invoice',
+  });
+  assert.equal(assessment.commissionMinor, '10000');
+  assert.equal(isAssessmentInvoiceable(state, assessment), true);
+
+  const result = refundLine(state, payment.id, '40000');
+  assert.equal(result.refund.totalCommissionReversedMinor, '4000');
+  assert.equal(assessment.commissionStatus, 'PARTIALLY_REVERSED');
+  assert.equal(isAssessmentInvoiceable(state, assessment), true);
+
+  // Seed Mode 2 assessment-242 (3,333) + this assessment's remaining 6,000.
+  assert.equal(computeAdminMetrics(state).outstandingReceivables, '9333');
+
+  const invoice = generateInvoice(state, 'biz-kanso', [assessment.id]);
+  assert.equal(invoice.totalCommissionMinor, '6000', 'invoice uses remaining, not original gross');
+  assert.equal(invoice.amountDueMinor, '6000');
+  assert.equal(assessment.commissionStatus, 'INVOICED');
+
+  markInvoicePaid(state, invoice.id);
+  assert.equal(invoice.paidAmountMinor, '6000');
+  const journal = state.ledgerJournals.find(
+    (j) => j.orderId === invoice.id && j.memo.includes('invoice payment'),
+  );
+  assert.equal(sumMoney(journal.postings.filter((p) => p.side === 'DEBIT').map((p) => p.amountMinor)), '6000');
+  assert.equal(sumMoney(journal.postings.filter((p) => p.side === 'CREDIT').map((p) => p.amountMinor)), '6000');
+});
+
+test('B. refund after invoice issue creates an adjustment and reduces amount due', () => {
+  const state = createSeedState();
+  const { assessment, payment } = createMode2Transaction(state, {
+    intentKey: 'mode2-refund-after-issue',
+  });
+  const invoice = generateInvoice(state, 'biz-kanso', [assessment.id]);
+  assert.equal(invoice.totalCommissionMinor, '10000');
+  assert.equal(invoice.amountDueMinor, '10000');
+
+  const result = refundLine(state, payment.id, '30000');
+  assert.equal(result.refund.totalCommissionReversedMinor, '3000');
+  assert.ok(result.invoiceAdjustment, 'an invoice adjustment/credit note is created');
+  assert.equal(result.invoiceAdjustment.amountMinor, '3000');
+  assert.equal(state.invoiceAdjustments.length, 1);
+
+  assert.equal(invoice.totalCommissionMinor, '10000', 'original billed total is preserved for audit');
+  assert.equal(invoice.adjustmentsMinor, '3000');
+  assert.equal(invoice.amountDueMinor, '7000');
+  assert.equal(invoice.invoiceStatus, 'ADJUSTED');
+
+  markInvoicePaid(state, invoice.id);
+  assert.equal(invoice.paidAmountMinor, '7000', 'only the reduced amount is collected');
+  const journal = state.ledgerJournals.find(
+    (j) => j.orderId === invoice.id && j.memo.includes('invoice payment'),
+  );
+  assert.equal(sumMoney(journal.postings.filter((p) => p.side === 'DEBIT').map((p) => p.amountMinor)), '7000');
+  assert.equal(sumMoney(journal.postings.filter((p) => p.side === 'CREDIT').map((p) => p.amountMinor)), '7000');
+  assert.throws(() => markInvoicePaid(state, invoice.id), /already PAID/);
+});
+
+test('C. refund after invoice payment creates a merchant credit note and balanced journal', () => {
+  const state = createSeedState();
+  const first = createMode2Transaction(state, { intentKey: 'mode2-refund-after-payment' });
+  const invoice = generateInvoice(state, 'biz-kanso', [first.assessment.id]);
+  markInvoicePaid(state, invoice.id);
+  assert.equal(invoice.paidAmountMinor, '10000');
+
+  const result = refundLine(state, first.payment.id, '30000');
+  assert.equal(result.refund.totalCommissionReversedMinor, '3000');
+  assert.ok(result.creditNote, 'a merchant credit note is created');
+  assert.equal(result.creditNote.amountMinor, '3000');
+  assert.equal(result.creditNote.remainingAmountMinor, '3000');
+  assert.equal(result.creditNote.status, 'OPEN');
+
+  // The historical paid invoice is not mutated.
+  assert.equal(invoice.totalCommissionMinor, '10000');
+  assert.equal(invoice.invoiceStatus, 'PAID');
+  assert.equal(invoice.paidAmountMinor, '10000');
+
+  const creditJournal = state.ledgerJournals.find((j) => j.orderId === result.creditNote.id);
+  assert.equal(creditJournal.mark, 'SIMULATED_DEMO_ONLY');
+  const debits = sumMoney(creditJournal.postings.filter((p) => p.side === 'DEBIT').map((p) => p.amountMinor));
+  const credits = sumMoney(creditJournal.postings.filter((p) => p.side === 'CREDIT').map((p) => p.amountMinor));
+  assert.equal(debits, '3000');
+  assert.equal(credits, '3000');
+  assert.ok(creditJournal.postings.some((p) => p.side === 'DEBIT' && p.account.includes('Void Commission Income')));
+  assert.ok(creditJournal.postings.some((p) => p.side === 'CREDIT' && p.account.includes('Merchant Credit Balance')));
+
+  const metrics = computeAdminMetrics(state);
+  assert.equal(metrics.commissionReversed, '3000');
+  assert.equal(metrics.merchantCreditBalance, '3000');
+
+  // The credit is reflected in the next invoice: 5,000 billed − 3,000 credit.
+  const second = createMode2Transaction(state, {
+    intentKey: 'mode2-next-invoice-after-credit',
+    amountMinor: '50000',
+  });
+  const secondInvoice = generateInvoice(state, 'biz-kanso', [second.assessment.id]);
+  assert.equal(secondInvoice.totalCommissionMinor, '5000');
+  assert.equal(secondInvoice.creditAppliedMinor, '3000');
+  assert.equal(secondInvoice.amountDueMinor, '2000');
+  assert.equal(result.creditNote.status, 'APPLIED');
+  assert.equal(result.creditNote.remainingAmountMinor, '0');
+
+  markInvoicePaid(state, secondInvoice.id);
+  assert.equal(secondInvoice.paidAmountMinor, '2000');
+});
+
+/* ------------------------------------------------------------------ */
+/* 6. Refund reconciliation across differently rated lines              */
 /* ------------------------------------------------------------------ */
 
 test('multi-line partial refund reconciles cash and commissionable base per line', () => {
@@ -264,7 +422,7 @@ test('multi-line partial refund reconciles cash and commissionable base per line
 });
 
 /* ------------------------------------------------------------------ */
-/* 6. Draft retry preservation                                          */
+/* 7. Draft retry preservation                                          */
 /* ------------------------------------------------------------------ */
 
 test('retry reuses the frozen draft quote and validates business/member', () => {
@@ -310,7 +468,7 @@ test('retry reuses the frozen draft quote and validates business/member', () => 
 });
 
 /* ------------------------------------------------------------------ */
-/* 7. Admin receivables and seed consistency                            */
+/* 8. Admin receivables and seed consistency                            */
 /* ------------------------------------------------------------------ */
 
 test('admin receivables are Mode 2 only; Mode 1 exceptions stay in split metrics', () => {

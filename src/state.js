@@ -33,6 +33,16 @@ export function loadState() {
     if (parsed?.version !== SEED_VERSION || required.some((key) => !Array.isArray(parsed[key]))) {
       return createSeedState();
     }
+    // Forward-compatible normalization for states persisted before invoice
+    // adjustments / merchant credit notes existed.
+    if (!Array.isArray(parsed.merchantInvoices)) parsed.merchantInvoices = [];
+    if (!Array.isArray(parsed.invoiceAdjustments)) parsed.invoiceAdjustments = [];
+    if (!Array.isArray(parsed.merchantCreditNotes)) parsed.merchantCreditNotes = [];
+    parsed.merchantInvoices.forEach((invoice) => {
+      if (invoice.adjustmentsMinor === undefined) invoice.adjustmentsMinor = '0';
+      if (invoice.creditAppliedMinor === undefined) invoice.creditAppliedMinor = '0';
+      if (invoice.amountDueMinor === undefined) invoice.amountDueMinor = invoice.totalCommissionMinor;
+    });
     return parsed;
   } catch {
     // Private browsing / disabled storage: run in-memory with seed data.
@@ -111,6 +121,51 @@ export function getAssessmentForOrder(state, orderId) {
 }
 export function getAssessmentLines(state, assessmentId) {
   return state.commissionAssessmentLines.filter((l) => l.assessmentId === assessmentId);
+}
+
+/**
+ * Commission summary derived from the child assessment lines. The parent
+ * `commissionMinor` is the original gross amount; refunds only reduce
+ * `remainingCommissionMinor` on the lines. Every invoice/receivable decision
+ * must therefore use the remaining amount, never the original gross.
+ */
+export function getAssessmentCommissionSummary(state, assessment) {
+  if (!assessment) {
+    return {
+      originalCommissionMinor: '0',
+      reversedCommissionMinor: '0',
+      remainingCommissionMinor: '0',
+      fullyReversed: true,
+    };
+  }
+  const lines = getAssessmentLines(state, assessment.id);
+  if (!lines.length) {
+    const original = moneyToBigInt(assessment.commissionMinor ?? '0');
+    return {
+      originalCommissionMinor: original.toString(),
+      reversedCommissionMinor: '0',
+      remainingCommissionMinor: original.toString(),
+      fullyReversed: original === 0n,
+    };
+  }
+  const original = sumMoney(lines.map((line) => line.originalCommissionMinor ?? line.commissionMinor ?? '0'));
+  const reversed = sumMoney(lines.map((line) => line.cumulativeCommissionReversedMinor ?? '0'));
+  const remaining = sumMoney(lines.map((line) => line.remainingCommissionMinor ?? line.commissionMinor ?? '0'));
+  return {
+    originalCommissionMinor: original,
+    reversedCommissionMinor: reversed,
+    remainingCommissionMinor: remaining,
+    fullyReversed: moneyToBigInt(remaining) === 0n,
+  };
+}
+
+export function getOpenMerchantCreditBalance(state, businessId = null) {
+  const notes = state.merchantCreditNotes ?? [];
+  return sumMoney(
+    notes
+      .filter((note) => note.status === 'OPEN' && (!businessId || note.businessId === businessId))
+      .map((note) => note.remainingAmountMinor ?? note.amountMinor ?? '0'),
+  );
 }
 export function getRefundsForPayment(state, paymentId) {
   return state.refunds.filter((r) => r.paymentId === paymentId);
@@ -801,6 +856,25 @@ export function executeRefund(state, { paymentId, cashRefundMinor, lineSelection
   assessment.merchantNetMinor = totals.merchantNetMinor;
   assessment.commissionStatus = deriveCommissionStatus(updatedLines, assessment.commissionStatus);
 
+  // If this assessment was already billed, keep the invoice/refund accounting
+  // relationship intact: unpaid invoices receive an adjustment; paid invoices
+  // receive a separate merchant credit note. The historical invoice is never
+  // rewritten to the reduced amount.
+  let invoiceAdjustment = null;
+  let creditNote = null;
+  if (assessment.invoiceId) {
+    const invoice = byId(state.merchantInvoices, assessment.invoiceId);
+    const adjustmentResult = recordInvoiceRefundAdjustment(state, {
+      assessment,
+      invoice,
+      reversedMinor: plan.totalCommissionReversedMinor,
+      refundId: refund.id,
+      now,
+    });
+    invoiceAdjustment = adjustmentResult.adjustment;
+    creditNote = adjustmentResult.creditNote;
+  }
+
   makeJournal(
     state,
     order.id,
@@ -818,23 +892,157 @@ export function executeRefund(state, { paymentId, cashRefundMinor, lineSelection
     amountMinor: plan.totalCommissionReversedMinor,
   });
 
-  return { refund, plan };
+  return { refund, plan, invoiceAdjustment, creditNote };
 }
 
 /**
- * Only Mode 2 assessments in ACCRUED status, with no invoice and no commission
- * reversal, can be invoiced. Mode 1 split exceptions belong to the allocation
- * reconciliation flow, not merchant commission receivables.
+ * A Mode 2 assessment remains invoiceable while any net commission remains,
+ * including after a partial refund (`PARTIALLY_REVERSED`). Fully reversed,
+ * already-invoiced, Mode 1, and zero-remaining assessments are excluded.
  */
-export function isAssessmentInvoiceable(state, assessment) {
+export function isAssessmentInvoiceable(state, assessment, businessId = null) {
   if (!assessment) return false;
-  if (assessment.commissionStatus !== 'ACCRUED' || assessment.invoiceId) return false;
+  if (assessment.invoiceId) return false;
+  if (businessId && assessment.businessId !== businessId) return false;
   const payment = state.payments.find((p) => p.id === assessment.paymentId);
   if (payment?.paymentMode !== 'MODE_2_DIRECT') return false;
-  const reversed = getAssessmentLines(state, assessment.id).some(
-    (line) => moneyToBigInt(line.cumulativeCommissionReversedMinor ?? '0') > 0n,
+  if (!['ACCRUED', 'PARTIALLY_REVERSED'].includes(assessment.commissionStatus)) return false;
+  const summary = getAssessmentCommissionSummary(state, assessment);
+  if (summary.fullyReversed) return false;
+  if (moneyToBigInt(summary.remainingCommissionMinor) <= 0n) return false;
+  return true;
+}
+
+function addMerchantCreditNote(state, {
+  businessId, invoiceId, assessmentId, refundId, amountMinor, reason, now,
+}) {
+  if (!Array.isArray(state.merchantCreditNotes)) state.merchantCreditNotes = [];
+  const amount = moneyToBigInt(amountMinor);
+  if (amount <= 0n) return null;
+  const creditNote = {
+    id: nextId(state.merchantCreditNotes, 'credit'),
+    businessId,
+    invoiceId,
+    assessmentId,
+    refundId,
+    amountMinor: amount.toString(),
+    remainingAmountMinor: amount.toString(),
+    appliedMinor: '0',
+    status: 'OPEN',
+    reason,
+    createdAt: now,
+  };
+  state.merchantCreditNotes.push(creditNote);
+  makeJournal(
+    state,
+    creditNote.id,
+    'Merchant commission credit note — simulated credit balance',
+    { account: 'Void Commission Income (reversal)', amountMinor: amount.toString() },
+    [{ account: 'Merchant Credit Balance (simulated)', amountMinor: amount.toString() }],
   );
-  return !reversed;
+  creditNote.journalId = state.ledgerJournals[state.ledgerJournals.length - 1].id;
+  return creditNote;
+}
+
+function applyMerchantCreditsToInvoice(state, invoice, amountMinor) {
+  let remaining = moneyToBigInt(amountMinor);
+  if (remaining <= 0n) return 0n;
+  const notes = (state.merchantCreditNotes ?? []).filter(
+    (note) => note.businessId === invoice.businessId && note.status === 'OPEN',
+  );
+  let applied = 0n;
+  for (const note of notes) {
+    if (remaining <= 0n) break;
+    const available = moneyToBigInt(note.remainingAmountMinor ?? note.amountMinor ?? '0');
+    if (available <= 0n) {
+      note.status = 'APPLIED';
+      continue;
+    }
+    const used = available < remaining ? available : remaining;
+    note.remainingAmountMinor = (available - used).toString();
+    note.appliedMinor = (moneyToBigInt(note.appliedMinor ?? '0') + used).toString();
+    note.appliedToInvoiceId = invoice.id;
+    if (moneyToBigInt(note.remainingAmountMinor) === 0n) note.status = 'APPLIED';
+    applied += used;
+    remaining -= used;
+  }
+  if (applied > 0n) {
+    makeJournal(
+      state,
+      invoice.id,
+      'Merchant credit applied to Mode 2 invoice — simulated',
+      { account: 'Merchant Credit Balance (simulated)', amountMinor: applied.toString() },
+      [{ account: 'Merchant Commission Receivable', amountMinor: applied.toString() }],
+    );
+  }
+  return applied;
+}
+
+/**
+ * When a refund reduces commission already covered by an invoice:
+ *  - unpaid invoice: add a credit adjustment and reduce the amount due while
+ *    preserving the original billed total for audit.
+ *  - paid invoice: never mutate the historical invoice; create an open merchant
+ *    credit note backed by a balanced simulated journal.
+ */
+export function recordInvoiceRefundAdjustment(state, {
+  assessment, invoice, reversedMinor, refundId, now = new Date().toISOString(),
+}) {
+  const reversed = moneyToBigInt(reversedMinor);
+  if (!assessment || !invoice || reversed <= 0n) return { adjustment: null, creditNote: null };
+  if (!Array.isArray(state.invoiceAdjustments)) state.invoiceAdjustments = [];
+
+  if (invoice.invoiceStatus === 'PAID') {
+    const creditNote = addMerchantCreditNote(state, {
+      businessId: assessment.businessId,
+      invoiceId: invoice.id,
+      assessmentId: assessment.id,
+      refundId,
+      amountMinor: reversed,
+      reason: 'Commission reversed after invoice payment',
+      now,
+    });
+    return { adjustment: null, creditNote };
+  }
+
+  const due = moneyToBigInt(invoice.amountDueMinor ?? invoice.totalCommissionMinor);
+  const adjustmentAmount = reversed < due ? reversed : due;
+  let adjustment = null;
+  if (adjustmentAmount > 0n) {
+    invoice.adjustmentsMinor = (
+      moneyToBigInt(invoice.adjustmentsMinor ?? '0') + adjustmentAmount
+    ).toString();
+    invoice.amountDueMinor = (due - adjustmentAmount).toString();
+    invoice.invoiceStatus = 'ADJUSTED';
+    adjustment = {
+      id: nextId(state.invoiceAdjustments, 'adj'),
+      invoiceId: invoice.id,
+      assessmentId: assessment.id,
+      refundId,
+      amountMinor: adjustmentAmount.toString(),
+      reason: 'Commission reversed after invoice issue',
+      createdAt: now,
+    };
+    state.invoiceAdjustments.push(adjustment);
+  }
+
+  // If prior credits already reduced the invoice below the reversed amount,
+  // the excess becomes an open merchant credit balance rather than a negative
+  // amount due.
+  const excess = reversed - adjustmentAmount;
+  const creditNote = excess > 0n
+    ? addMerchantCreditNote(state, {
+      businessId: assessment.businessId,
+      invoiceId: invoice.id,
+      assessmentId: assessment.id,
+      refundId,
+      amountMinor: excess,
+      reason: 'Commission reversal exceeded invoice amount due',
+      now,
+    })
+    : null;
+
+  return { adjustment, creditNote };
 }
 
 export function generateInvoice(state, businessId, assessmentIds) {
@@ -847,29 +1055,47 @@ export function generateInvoice(state, businessId, assessmentIds) {
   if (assessments.some((a) => a.businessId !== businessId)) {
     throw new Error('Assessment belongs to a different business');
   }
-  const invalid = assessments.find((a) => !isAssessmentInvoiceable(state, a));
+  const invalid = assessments.find((a) => !isAssessmentInvoiceable(state, a, businessId));
   if (invalid) {
     const payment = state.payments.find((p) => p.id === invalid.paymentId);
     if (payment?.paymentMode !== 'MODE_2_DIRECT') {
       throw new Error('Mode 1 split assessments cannot be invoiced as merchant receivables');
     }
     if (invalid.invoiceId) throw new Error('Assessment has already been invoiced');
-    if (invalid.commissionStatus !== 'ACCRUED') {
-      throw new Error(`Only ACCRUED assessments can be invoiced (found ${invalid.commissionStatus})`);
+    const summary = getAssessmentCommissionSummary(state, invalid);
+    if (summary.fullyReversed) {
+      throw new Error('Fully reversed assessments cannot be invoiced');
     }
-    throw new Error('Reversed assessments are not available for invoicing until the adjustment is resolved');
+    if (!['ACCRUED', 'PARTIALLY_REVERSED'].includes(invalid.commissionStatus)) {
+      throw new Error(`Only accrued or partially reversed assessments can be invoiced (found ${invalid.commissionStatus})`);
+    }
+    throw new Error('Assessment is not available for invoicing');
   }
 
+  const totalCommissionMinor = sumMoney(
+    assessments.map((a) => getAssessmentCommissionSummary(state, a).remainingCommissionMinor),
+  );
   const invoice = {
     id: nextId(state.merchantInvoices, 'invoice'),
     businessId,
     invoiceNumber: `INV-${String(state.merchantInvoices.length + 1).padStart(5, '0')}`,
     assessmentIds: [...assessmentIds],
-    totalCommissionMinor: sumMoney(assessments.map((a) => a.commissionMinor)),
+    totalCommissionMinor,
+    adjustmentsMinor: '0',
+    creditAppliedMinor: '0',
+    amountDueMinor: totalCommissionMinor,
     invoiceStatus: 'ISSUED',
     createdAt: new Date().toISOString(),
   };
   state.merchantInvoices.push(invoice);
+
+  const creditApplied = applyMerchantCreditsToInvoice(state, invoice, totalCommissionMinor);
+  if (creditApplied > 0n) {
+    invoice.creditAppliedMinor = creditApplied.toString();
+    invoice.amountDueMinor = (moneyToBigInt(totalCommissionMinor) - creditApplied).toString();
+    if (moneyToBigInt(invoice.amountDueMinor) === 0n) invoice.invoiceStatus = 'CREDITED';
+  }
+
   assessments.forEach((assessment) => {
     assessment.invoiceId = invoice.id;
     assessment.commissionStatus = 'INVOICED';
@@ -883,6 +1109,13 @@ export function markInvoicePaid(state, invoiceId) {
   if (invoice.invoiceStatus === 'PAID') {
     throw new Error('Invoice is already PAID; duplicate payment posting prevented');
   }
+  if (invoice.invoiceStatus === 'CREDITED') {
+    throw new Error('Invoice has no amount due after credit application');
+  }
+  const amountDue = moneyToBigInt(invoice.amountDueMinor ?? invoice.totalCommissionMinor);
+  if (amountDue <= 0n) {
+    throw new Error('Invoice has no amount due after adjustments; original gross cannot be collected');
+  }
   const alreadyPosted = state.ledgerJournals.some(
     (journal) => journal.orderId === invoice.id && journal.memo.includes('invoice payment'),
   );
@@ -890,6 +1123,7 @@ export function markInvoicePaid(state, invoiceId) {
 
   invoice.invoiceStatus = 'PAID';
   invoice.paidAt = new Date().toISOString();
+  invoice.paidAmountMinor = amountDue.toString();
   invoice.assessmentIds.forEach((id) => {
     const assessment = byId(state.commissionAssessments, id);
     if (assessment && ['INVOICED', 'ACCRUED'].includes(assessment.commissionStatus)) {
@@ -901,8 +1135,8 @@ export function markInvoicePaid(state, invoiceId) {
     state,
     invoice.id,
     'Mode 2 invoice payment — simulated bank receipt',
-    { account: 'Simulated Bank / Cash', amountMinor: invoice.totalCommissionMinor },
-    [{ account: 'Merchant Commission Receivable', amountMinor: invoice.totalCommissionMinor }],
+    { account: 'Simulated Bank / Cash', amountMinor: amountDue.toString() },
+    [{ account: 'Merchant Commission Receivable', amountMinor: amountDue.toString() }],
   );
   invoice.paymentJournalId = state.ledgerJournals[state.ledgerJournals.length - 1].id;
   return invoice;
@@ -920,10 +1154,9 @@ export function computeAdminMetrics(state) {
   const gmv = sumMoney(paidOrders.map((o) => o.customerPayableMinor));
   const assessments = state.commissionAssessments;
   const accrued = sumMoney(
-    assessments.filter((a) => a.commissionStatus === 'ACCRUED').map((a) => a.commissionMinor),
-  );
-  const received = sumMoney(
-    assessments.filter((a) => a.commissionStatus === 'PAID').map((a) => a.commissionMinor),
+    assessments
+      .filter((a) => a.commissionStatus === 'ACCRUED')
+      .map((a) => getAssessmentCommissionSummary(state, a).remainingCommissionMinor),
   );
   const awaitingSplit = sumMoney(
     state.paymentAllocations.filter((a) => a.allocationStatus !== 'SETTLED' && a.beneficiaryType === 'VOID').map((a) => a.expectedAmountMinor),
@@ -934,10 +1167,53 @@ export function computeAdminMetrics(state) {
   const mode2PaymentIds = new Set(
     state.payments.filter((p) => p.paymentMode === 'MODE_2_DIRECT').map((p) => p.id),
   );
-  const receivables = sumMoney(
-    state.commissionAssessments
-      .filter((a) => ['ACCRUED', 'INVOICED'].includes(a.commissionStatus) && mode2PaymentIds.has(a.paymentId))
+  const mode2Assessments = assessments.filter((a) => mode2PaymentIds.has(a.paymentId));
+  // Partially reversed assessments keep their remaining net commission in the
+  // receivable total; fully reversed or paid ones drop out.
+  const uninvoicedRemaining = sumMoney(
+    mode2Assessments
+      .filter((a) => !a.invoiceId && !['PAID', 'REVERSED'].includes(a.commissionStatus))
+      .map((a) => getAssessmentCommissionSummary(state, a).remainingCommissionMinor),
+  );
+  const unpaidInvoiceDue = sumMoney(
+    (state.merchantInvoices ?? [])
+      .filter((invoice) => ['ISSUED', 'ADJUSTED'].includes(invoice.invoiceStatus))
+      .map((invoice) => invoice.amountDueMinor ?? invoice.totalCommissionMinor),
+  );
+  const openCreditBalance = getOpenMerchantCreditBalance(state);
+  const netReceivable = (
+    moneyToBigInt(uninvoicedRemaining)
+    + moneyToBigInt(unpaidInvoiceDue)
+    - moneyToBigInt(openCreditBalance)
+  );
+  const receivables = (netReceivable > 0n ? netReceivable : 0n).toString();
+
+  // Collected and reversed commission stay separately visible. Paid invoices
+  // retain their historical paid amount even if a later refund creates a
+  // merchant credit note.
+  const paidInvoices = (state.merchantInvoices ?? []).filter((invoice) => invoice.invoiceStatus === 'PAID');
+  const receivedFromInvoices = sumMoney(
+    paidInvoices.map((invoice) => invoice.paidAmountMinor ?? invoice.amountDueMinor ?? invoice.totalCommissionMinor),
+  );
+  const receivedMode1 = sumMoney(
+    assessments
+      .filter((a) => a.commissionStatus === 'PAID' && !mode2PaymentIds.has(a.paymentId))
       .map((a) => a.commissionMinor),
+  );
+  const receivedMode2Uninvoiced = sumMoney(
+    mode2Assessments
+      .filter((a) => a.commissionStatus === 'PAID' && !a.invoiceId)
+      .map((a) => a.commissionMinor),
+  );
+  const received = (
+    moneyToBigInt(receivedFromInvoices)
+    + moneyToBigInt(receivedMode1)
+    + moneyToBigInt(receivedMode2Uninvoiced)
+  ).toString();
+  const commissionReversed = sumMoney(
+    state.commissionAssessmentLines
+      .filter((line) => mode2Assessments.some((a) => a.id === line.assessmentId))
+      .map((line) => line.cumulativeCommissionReversedMinor ?? '0'),
   );
   const reconciliation = state.paymentAllocations.filter(
     (a) => a.allocationStatus === 'RECONCILIATION_REQUIRED',
@@ -950,6 +1226,8 @@ export function computeAdminMetrics(state) {
     gmv,
     commissionAccrued: accrued,
     commissionReceived: received,
+    commissionReversed,
+    merchantCreditBalance: openCreditBalance,
     commissionAwaitingSplit: awaitingSplit,
     outstandingReceivables: receivables,
     reconciliationCount: reconciliation,
@@ -978,13 +1256,13 @@ export function computePartnerMetrics(state, businessId) {
     ),
     mode2Accrued: sumMoney(
       assessments
-        .filter((a) => a.commissionStatus === 'ACCRUED' && mode2Payments.some((p) => p.id === a.paymentId))
-        .map((a) => a.commissionMinor),
+        .filter((a) => ['ACCRUED', 'PARTIALLY_REVERSED'].includes(a.commissionStatus) && !a.invoiceId && mode2Payments.some((p) => p.id === a.paymentId))
+        .map((a) => getAssessmentCommissionSummary(state, a).remainingCommissionMinor),
     ),
     mode2Invoiced: sumMoney(
       assessments
         .filter((a) => ['INVOICED', 'PAID'].includes(a.commissionStatus) && mode2Payments.some((p) => p.id === a.paymentId))
-        .map((a) => a.commissionMinor),
+        .map((a) => getAssessmentCommissionSummary(state, a).remainingCommissionMinor),
     ),
     mode1Count: mode1Payments.length,
     mode2Count: mode2Payments.length,

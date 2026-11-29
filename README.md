@@ -72,7 +72,7 @@ The app boots from an empty LocalStorage into deterministic seed data. Use **↺
   - Card revocation revokes its QR tokens but keeps the membership.
   - QR payloads are opaque demo strings; no member ID or PII is encoded.
 - **Network / catalog:** `businessCategories` (directory), `commissionCategories` (rate config), `businesses` (`PENDING | APPROVED | SUSPENDED | REJECTED`, optional partner override), `catalogItems`, `memberOffers` (business, optional product, tier, discount type/value, `quickChargeEligible`).
-- **Commerce / finance:** `orders` (order status), `orderItems`, `payments` (payment status + verification level + fee bearer), `paymentAllocations` (Mode 1 only), `commissionAssessments`, `commissionAssessmentLines` (snapshotted rate + per-line refund tracking), `merchantInvoices`, `refunds`, `refundLineAllocations`, `paymentAttempts`, `idempotencyKeys`, and `ledgerJournals` + postings marked `SIMULATED_DEMO_ONLY`.
+- **Commerce / finance:** `orders` (order status), `orderItems`, `payments` (payment status + verification level + fee bearer), `paymentAllocations` (Mode 1 only), `commissionAssessments`, `commissionAssessmentLines` (snapshotted rate + per-line refund tracking), `merchantInvoices` (billed total, adjustments, credits, amount due), `invoiceAdjustments`, `merchantCreditNotes`, `refunds`, `refundLineAllocations`, `paymentAttempts`, `idempotencyKeys`, and `ledgerJournals` + postings marked `SIMULATED_DEMO_ONLY`.
 
 ### Financial engine (`src/calculator.js`)
 
@@ -111,8 +111,8 @@ The app boots from an empty LocalStorage into deterministic seed data. Use **↺
 - **Overview** — platform metrics including commission received vs accrued, awaiting split settlement, outstanding receivables, and reconciliation count.
 - **Businesses** — approve/reject applications, suspend/reactivate (immediately changes Member Explore while preserving history), directory and commission-category assignment, partner overrides.
 - **Memberships** — Core/Plus benefits and offer config (including `quickChargeEligible`), member/card/QR lifecycle controls.
-- **Financials & Refunds** — orders, allocations with failure reasons and reconciliation resolution, disputes, balanced simulated journals, and full/partial refunds across selected assessment lines.
-- **Commissions** — global/category/partner rates for future transactions, Mode 2 invoice generation, and mark-invoice-paid.
+- **Financials & Refunds** — orders, allocations with failure reasons and reconciliation resolution, disputes, balanced simulated journals, and full/partial refunds across selected assessment lines, including invoice adjustments and merchant credit notes.
+- **Commissions** — global/category/partner rates for future transactions, Mode 2 invoice generation with remaining-commission billing, invoice adjustments/credit notes, and mark-invoice-paid.
 
 Use the top-bar role switcher to swap the **entire navigation and layout**; role, route, and active persona/business are synced to the hash and LocalStorage. Browser Back/Forward and reload work.
 
@@ -121,7 +121,7 @@ Use the top-bar role switcher to swap the **entire navigation and layout**; role
 ## 4. Verification performed
 
 - `npm install` — clean install, 0 vulnerabilities.
-- `npm test` — 23/23 passing across `tests/calculator.test.js` (13 tests) and `tests/state.test.js` (10 tests): all required split examples, `MAX_SAFE_INTEGER` BigInt formatting, rate precedence and bounds, mixed-category aggregation, perk gating, multi-step refunds, expired/date-invalid entitlement, POS card/QR gating, exact-amount allocation reconciliation, strict Mode 2 invoice eligibility, balanced invoice-payment journals, multi-line refund reconciliation, draft retry preservation, and Mode 1 vs Mode 2 receivable metrics.
+- `npm test` — 26/26 passing across `tests/calculator.test.js` (13 tests) and `tests/state.test.js` (13 tests): all required split examples, `MAX_SAFE_INTEGER` BigInt formatting, rate precedence and bounds, mixed-category aggregation, perk gating, multi-step refunds, expired/date-invalid entitlement, POS card/QR gating, exact-amount allocation reconciliation, remaining-commission Mode 2 invoicing, invoice adjustments, merchant credit notes, balanced invoice-payment/credit journals, multi-line refund reconciliation, draft retry preservation, and Mode 1 vs Mode 2 receivable metrics.
 - `npm run build` — clean Vite production build, no warnings or errors.
 - Browser smoke verification (Chromium): role switching and full nav swap, persona/business switching, production-boundaries disclosure, Explore search/filter, onboarding, card flip + QR regeneration + card revocation, cart checkout with offer/discounts and Mode 1 failed allocation, receipts, activity statuses, Mode 2 Quick Charge with partner-override rate snapshot and merchant confirmation, partner verification presets, partner suspension/reactivation visible in Explore, allocation reconciliation, full refund via UI, invoice generation/mark-paid, LocalStorage reload persistence, Reset Demo Data, browser Back/Forward, and mobile layout in a 390px viewport.
 - A domain-level integration script also verified mixed-category aggregation, failed-attempt retry without duplicate orders/payments/assessments, idempotent duplicate submit, Mode 2 no-allocation rule, multi-line partial refunds, invoice lifecycle, persistence, and reset.
@@ -131,9 +131,16 @@ Use the top-bar role switcher to swap the **entire navigation and layout**; role
 - Admin refund forms derive per-line cash and base reversals from one cash total, cap each line at its remaining refundable base, disable fully refunded lines, and keep payment/line totals reconciled.
 - Basis-point rates and percentage discounts are validated at 0–10,000 bps in the shared engine and state mutations.
 - Allocations can only be SETTLED at exactly the expected amount; partial amounts are rejected.
-- Invoices accept only uninvoiced ACCRUED Mode 2 assessments; invoice payment posts one balanced simulated bank/receivable journal and blocks duplicate posting.
+- Invoices accept uninvoiced Mode 2 assessments with remaining net commission, including partially reversed assessments. Invoice payment posts one balanced simulated bank/receivable journal and blocks duplicate posting.
 - VC-000243's commission is PAID because its VOID allocation settled; outstanding merchant receivables are Mode 2 only.
 - Retries reuse a frozen draft quote (business/member validated), so cart edits after a failed attempt cannot change the original order.
+
+### Final invoice/refund consistency patch
+- A partial refund before invoicing leaves the assessment `PARTIALLY_REVERSED` but invoiceable for its remaining net commission; the invoice bills the remaining amount, never the original gross.
+- A refund after an unpaid invoice is issued creates an `invoiceAdjustments` credit line and reduces `amountDueMinor` while preserving the original billed total. The invoice status becomes `ADJUSTED`.
+- A refund after an invoice is paid never mutates the historical paid invoice. It creates an open `merchantCreditNotes` balance backed by a balanced `SIMULATED_DEMO_ONLY` journal (debit commission reversal, credit merchant credit balance).
+- Open merchant credits are applied automatically to the next invoice for that business and are netted from outstanding receivables. Collected commission (`commissionReceived`) and reversed commission (`commissionReversed`) are reported separately.
+- Partially reversed Mode 2 assessments remain visible in outstanding receivables; fully reversed assessments do not. No invoice can collect its original gross after an adjustment.
 
 ### Honest limitations / not verified
 - No real payment processor, bank settlement, auth, RLS, webhook, or cryptographic QR verification exists by design.
