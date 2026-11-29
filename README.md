@@ -61,7 +61,8 @@ The app boots from an empty LocalStorage into deterministic seed data. Use **↺
 │       ├── components.css       # Cards, badges, tables, 3D card, modals, toasts, receipts
 │       └── responsive.css       # Desktop / tablet / mobile adaptations
 └── tests/
-    └── calculator.test.js       # BigInt splits, rounding, rate precedence, refunds
+    ├── calculator.test.js       # BigInt splits, rounding, rate precedence, refunds
+    └── state.test.js            # Entitlement, rate bounds, reconciliation, invoices, refunds, drafts
 ```
 
 ### State architecture (independent models, never one overloaded status)
@@ -79,7 +80,9 @@ The app boots from an empty LocalStorage into deterministic seed data. Use **↺
 - All amounts are integer minor-unit **decimal strings** in state/LocalStorage. Arithmetic is **BigInt only**, including display formatting (manual grouping, no `Number(...)` on money, no exponent notation).
 - Commission split uses floored basis-point math: `commission = base * bps / 10000`, `merchantNet = base - commission`, so `commission + merchantNet === base` always.
 - Rate precedence is resolved **per line** and snapshotted at transaction creation: **Partner override > Commission category > Global default (1000 bps)**. Existing assessment lines never change when rates are edited.
-- **Provisional demo policy:** `commissionBase = subtotal − memberDiscount`, excluding taxes and tips. This is explicitly not an approved contractual or tax policy.
+- **Rate validation:** every commission rate and percentage member discount must be an integer in `[0, 10000]` bps, enforced in `assertRateBps()` and all state mutations. 100% commission yields zero merchant net, never a negative allocation.
+- **Provisional demo policy:** `commissionBase = subtotal − memberDiscount`, excluding taxes and tips. Under this tax-free/tip-free policy each refund line's cash refund equals its commissionable-base reversal. This is explicitly not an approved contractual or tax policy.
+- **Entitlement:** member offers require ACTIVE member + ACTIVE membership + today within validity dates. Partner POS additionally requires ACTIVE card and ACTIVE QR token. Tier alone never grants perks.
 - Provider fees (`providerFeeMinor`, `providerFeeBearer`) are informational and tracked separately; they never alter the 90/10 beneficiary split.
 - Refunds validate payment-level cash (`originalRefundableMinor`, `cumulativeRefundedMinor`, `remainingRefundableMinor`) and per-line commissionable base independently, with proportional reversal and full-refund remainder absorption. `refundLineAllocations` reconciles line cash to the payment-level cash refund.
 - One idempotency key per logical checkout / Quick Charge intent; duplicate submissions reuse the stored result. **This is a local duplicate-click guard, not production-grade distributed idempotency.**
@@ -118,10 +121,19 @@ Use the top-bar role switcher to swap the **entire navigation and layout**; role
 ## 4. Verification performed
 
 - `npm install` — clean install, 0 vulnerabilities.
-- `npm test` — 13/13 passing: required examples (100000 → 10000/90000, 33333 → 3333/30000, 99999 → 9999/90000, 125500 → 12550/112950), values above `Number.MAX_SAFE_INTEGER` with exact BigInt formatting, rate precedence, mixed-category per-line aggregation, Quick Charge perk gating, multi-step partial refunds with rounding remainder absorption, refund validation, and idempotency key uniqueness.
+- `npm test` — 23/23 passing across `tests/calculator.test.js` (13 tests) and `tests/state.test.js` (10 tests): all required split examples, `MAX_SAFE_INTEGER` BigInt formatting, rate precedence and bounds, mixed-category aggregation, perk gating, multi-step refunds, expired/date-invalid entitlement, POS card/QR gating, exact-amount allocation reconciliation, strict Mode 2 invoice eligibility, balanced invoice-payment journals, multi-line refund reconciliation, draft retry preservation, and Mode 1 vs Mode 2 receivable metrics.
 - `npm run build` — clean Vite production build, no warnings or errors.
 - Browser smoke verification (Chromium): role switching and full nav swap, persona/business switching, production-boundaries disclosure, Explore search/filter, onboarding, card flip + QR regeneration + card revocation, cart checkout with offer/discounts and Mode 1 failed allocation, receipts, activity statuses, Mode 2 Quick Charge with partner-override rate snapshot and merchant confirmation, partner verification presets, partner suspension/reactivation visible in Explore, allocation reconciliation, full refund via UI, invoice generation/mark-paid, LocalStorage reload persistence, Reset Demo Data, browser Back/Forward, and mobile layout in a 390px viewport.
 - A domain-level integration script also verified mixed-category aggregation, failed-attempt retry without duplicate orders/payments/assessments, idempotent duplicate submit, Mode 2 no-allocation rule, multi-line partial refunds, invoice lifecycle, persistence, and reset.
+
+### Targeted QA corrections
+- Membership benefits are now gated by member/membership status and validity dates (plus card/QR at POS); Jordan Lee remains expired with active card/QR.
+- Admin refund forms derive per-line cash and base reversals from one cash total, cap each line at its remaining refundable base, disable fully refunded lines, and keep payment/line totals reconciled.
+- Basis-point rates and percentage discounts are validated at 0–10,000 bps in the shared engine and state mutations.
+- Allocations can only be SETTLED at exactly the expected amount; partial amounts are rejected.
+- Invoices accept only uninvoiced ACCRUED Mode 2 assessments; invoice payment posts one balanced simulated bank/receivable journal and blocks duplicate posting.
+- VC-000243's commission is PAID because its VOID allocation settled; outstanding merchant receivables are Mode 2 only.
+- Retries reuse a frozen draft quote (business/member validated), so cart edits after a failed attempt cannot change the original order.
 
 ### Honest limitations / not verified
 - No real payment processor, bank settlement, auth, RLS, webhook, or cryptographic QR verification exists by design.

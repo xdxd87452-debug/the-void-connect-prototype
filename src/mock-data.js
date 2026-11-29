@@ -649,7 +649,8 @@ export function createSeedState() {
       commissionBaseMinor: '500000',
       commissionMinor: '50000',
       merchantNetMinor: '450000',
-      commissionStatus: 'ACCRUED',
+      // VOID allocation for VC-000243 is SETTLED, so the commission is collected.
+      commissionStatus: 'PAID',
       invoiceId: null,
       createdAt: '2026-05-11T11:07:00Z',
     },

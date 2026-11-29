@@ -1,10 +1,10 @@
 import { bind, bindChange, bindInput, checked, esc, fieldValue } from '../../components/dom.js';
-import { moneyToBigInt, quoteCartLine } from '../../calculator.js';
+import { moneyToBigInt, quoteCartLine, resolveOfferDiscount } from '../../calculator.js';
 import {
-  byId,
   createIdempotencyKey,
   getBusiness,
   informationalProviderFee,
+  isMemberEntitled,
   resolveRateForLine,
   submitTransaction,
 } from '../../state.js';
@@ -30,8 +30,10 @@ function ensureIntent() {
 
 function eligibleOffer(ctx) {
   const { state } = ctx;
-  const member = byId(state.members, form.memberId);
-  if (!member) return null;
+  const member = state.members.find((m) => m.id === form.memberId);
+  // POS perks require an ACTIVE member, membership valid today, ACTIVE card and
+  // ACTIVE QR token — not merely a matching tier.
+  if (!member || !isMemberEntitled(state, member.id, { requirePosVerification: true })) return null;
   return state.memberOffers.find(
     (o) => o.businessId === state.activeBusinessId &&
       o.tierId === member.tierId &&
@@ -50,19 +52,24 @@ function prepareQuote(ctx, root) {
 
   const offer = eligibleOffer(ctx);
   const perkSelected = root ? checked(root, 'perk') : form.perkSelected;
-  let discount = '0n';
-  if (offer && perkSelected) {
-    discount = offer.discountType === 'PERCENT'
-      ? ((base * moneyToBigInt(offer.discountBps)) / 10000n).toString()
-      : moneyToBigInt(offer.discountValueMinor) > base ? base.toString() : String(offer.discountValueMinor);
-  }
+  const member = state.members.find((m) => m.id === form.memberId);
+  const discount = offer
+    ? resolveOfferDiscount({
+        offer,
+        tierId: member?.tierId ?? null,
+        context: 'QUICK_CHARGE',
+        quickChargePerkSelected: perkSelected,
+        amountMinor: base.toString(),
+        catalogItemId: null,
+      })
+    : '0';
   const categoryId = form.categoryId || null;
   const rate = resolveRateForLine(state, { businessId: state.activeBusinessId, commissionCategoryId: categoryId });
   const line = quoteCartLine({
     itemNameSnapshot: (root ? fieldValue(root, 'description') : form.description) || 'Quick Charge (ad-hoc)',
     quantity: '1',
     unitPriceMinor: base.toString(),
-    lineDiscountMinor: discount === '0n' ? '0' : discount,
+    lineDiscountMinor: discount,
     commissionCategoryIdSnapshot: categoryId,
     rateBpsSnapshot: rate.rateBps,
     rateSourceSnapshot: rate.rateSource,

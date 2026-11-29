@@ -11,6 +11,7 @@ import { statusBadge } from '../components/status-badges.js';
 import {
   byId,
   getBusiness,
+  getMembershipEntitlement,
   resolveRateForLine,
 } from '../state.js';
 
@@ -76,6 +77,9 @@ export function prepareCartQuote(state, member, options = {}) {
   if (!cart.length) return null;
   const usedFixedOffers = new Set();
   const appliedOffers = [];
+  // Tier alone is not enough: member + membership + validity dates all matter.
+  const entitlement = getMembershipEntitlement(state, member?.id ?? null);
+  const eligibleTierId = entitlement.offersEligible ? member?.tierId ?? null : null;
 
   const lines = cart.map((entry) => {
     const item = byId(state.catalogItems, entry.catalogItemId);
@@ -85,7 +89,7 @@ export function prepareCartQuote(state, member, options = {}) {
     const offer = findApplicableOffer({
       offers: state.memberOffers,
       businessId: entry.businessId,
-      tierId: member?.tierId ?? null,
+      tierId: eligibleTierId,
       catalogItemId: entry.catalogItemId,
     });
     let lineDiscountMinor = '0';
@@ -93,7 +97,7 @@ export function prepareCartQuote(state, member, options = {}) {
       const skipFixed = offer.discountType === 'FIXED' && usedFixedOffers.has(offer.id);
       const discount = resolveOfferDiscount({
         offer,
-        tierId: member?.tierId ?? null,
+        tierId: eligibleTierId,
         context: 'CART',
         amountMinor: lineSubtotal,
         catalogItemId: entry.catalogItemId,
@@ -125,6 +129,7 @@ export function prepareCartQuote(state, member, options = {}) {
     lines,
     businessId: cart[0].businessId,
     appliedOffers,
+    entitlement,
   };
 }
 

@@ -4,6 +4,7 @@ import {
   byId,
   generateInvoice,
   getBusiness,
+  isAssessmentInvoiceable,
   markInvoicePaid,
   setGlobalDefaultRate,
   updateBusiness,
@@ -17,13 +18,12 @@ let invoiceBusinessId = null;
 export function render(ctx) {
   const { state } = ctx;
   if (!invoiceBusinessId) invoiceBusinessId = state.activeBusinessId ?? state.businesses[0]?.id ?? null;
-  // Only merchant-confirmed Mode 2 receivables are invoiceable. Mode 1
-  // commissions are handled by the split settlement allocations instead.
-  const accrued = state.commissionAssessments.filter((a) => {
-    if (a.businessId !== invoiceBusinessId) return false;
-    if (!['ACCRUED', 'INVOICED'].includes(a.commissionStatus)) return false;
-    return state.payments.find((p) => p.id === a.paymentId)?.paymentMode === 'MODE_2_DIRECT';
-  });
+  // Strict invoice eligibility is shared with generateInvoice(): Mode 2,
+  // ACCRUED, uninvoiced, no commission reversal. No already-invoiced or Mode 1
+  // assessment can be selected twice.
+  const accrued = state.commissionAssessments.filter(
+    (a) => a.businessId === invoiceBusinessId && isAssessmentInvoiceable(state, a),
+  );
 
   return `
     <section class="page">
@@ -36,7 +36,7 @@ export function render(ctx) {
             <div class="inline-form">
               <div class="field">
                 <label class="field__label" for="global-rate">Basis points (default 1000 = 10%)</label>
-                <input class="input tabular" id="global-rate" name="globalRate" value="${esc(state.config.globalDefaultRateBps)}" />
+                <input class="input tabular" id="global-rate" name="globalRate" type="number" min="0" max="10000" step="1" value="${esc(state.config.globalDefaultRateBps)}" />
               </div>
               <button class="button" type="button" data-action="save-global">Save</button>
             </div>
@@ -66,7 +66,7 @@ export function render(ctx) {
                   return `
                     <tr>
                       <td>${esc(c.name)}</td>
-                      <td><input class="input tabular" name="cat-${esc(c.id)}" value="${esc(c.defaultCommissionRateBps ?? '')}" placeholder="global" style="max-width:120px" aria-label="Rate for ${esc(c.name)}" /></td>
+                      <td><input class="input tabular" name="cat-${esc(c.id)}" type="number" min="0" max="10000" step="1" value="${esc(c.defaultCommissionRateBps ?? '')}" placeholder="global" style="max-width:120px" aria-label="Rate for ${esc(c.name)}" /></td>
                       <td>${rateBadge(resolved.rateSource, resolved.rateBps)}</td>
                       <td><button class="button button--small" type="button" data-action="save-category" data-id="${esc(c.id)}">Save</button></td>
                     </tr>
@@ -93,7 +93,7 @@ export function render(ctx) {
                   return `
                     <tr>
                       <td>${esc(b.name)}</td>
-                      <td><input class="input tabular" name="partner-${esc(b.id)}" value="${esc(b.customCommissionRateBps ?? '')}" placeholder="none" style="max-width:120px" aria-label="Override for ${esc(b.name)}" /></td>
+                      <td><input class="input tabular" name="partner-${esc(b.id)}" type="number" min="0" max="10000" step="1" value="${esc(b.customCommissionRateBps ?? '')}" placeholder="none" style="max-width:120px" aria-label="Override for ${esc(b.name)}" /></td>
                       <td>${rateBadge(resolved.rateSource, resolved.rateBps)}</td>
                       <td><button class="button button--small" type="button" data-action="save-partner" data-id="${esc(b.id)}">Save</button></td>
                     </tr>

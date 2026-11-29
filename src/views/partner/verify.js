@@ -14,9 +14,12 @@ function resultMarkup(ctx) {
   const snapshot = verificationSnapshot(state, resultId);
   if (!snapshot.member) return '<p class="text-danger">Member not found.</p>';
   const activeBusiness = getBusiness(state, state.activeBusinessId);
-  const offers = state.memberOffers.filter(
-    (o) => o.tierId === snapshot.member.tierId && o.businessId === activeBusiness?.id,
-  );
+  // Verification (including membership validity dates) gates perk display.
+  const offers = snapshot.canTransact
+    ? state.memberOffers.filter(
+        (o) => o.tierId === snapshot.member.tierId && o.businessId === activeBusiness?.id,
+      )
+    : [];
   return `
     <div class="stack">
       <div class="spread">
@@ -31,12 +34,12 @@ function resultMarkup(ctx) {
       <div class="badge-pair"><span class="badge-pair__label">Card status</span>${statusBadge(snapshot.card?.status ?? 'UNKNOWN')}</div>
       <div class="badge-pair"><span class="badge-pair__label">QR token status</span>${statusBadge(snapshot.token?.status ?? 'REVOKED')}</div>
       <div class="notice ${snapshot.canTransact ? 'notice--info' : 'notice--danger'}">
-        <strong>${snapshot.canTransact ? 'All three lifecycles are active' : 'Verification blocked'}</strong>
-        Membership, card, and QR statuses are checked independently. A revoked card or QR token blocks POS verification even when the membership is active.
+        <strong>${snapshot.canTransact ? 'Membership valid and all three lifecycles are active' : 'Verification blocked'}</strong>
+        Membership, card, and QR statuses are checked independently. ${snapshot.dateValid ? '' : 'Membership validity dates do not cover today. '}Expired or revoked credentials block POS verification and all perks.
       </div>
       <div>
         <p class="mini-label">Eligible perks at ${esc(activeBusiness?.name ?? 'this business')}</p>
-        ${offers.length ? offers.map((offer) => `<p class="hint">• ${esc(offer.label)}${offer.quickChargeEligible ? ' (Quick Charge eligible, must be selected)' : ''}</p>`).join('') : '<p class="hint">None configured for this tier.</p>'}
+        ${offers.length ? offers.map((offer) => `<p class="hint">• ${esc(offer.label)}${offer.quickChargeEligible ? ' (Quick Charge eligible, must be selected)' : ''}</p>`).join('') : `<p class="hint">${snapshot.canTransact ? 'None configured for this tier.' : 'No eligible perks — member failed verification.'}</p>`}
       </div>
       ${snapshot.token ? `<div class="notice notice--warning"><strong>Demo QR — not a live credential</strong><div style="color:#0b1120;background:#eef2f8;padding:10px;border-radius:8px;margin-top:8px;display:inline-block">${demoQrSvg(snapshot.token.tokenId)}</div><p class="hint tabular" style="margin-top:6px">${esc(snapshot.token.tokenId)}</p></div>` : ''}
     </div>

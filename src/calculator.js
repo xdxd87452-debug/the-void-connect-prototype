@@ -104,13 +104,24 @@ export function formatRate(rateBps) {
 /* ------------------------------------------------------------------ */
 
 /**
+ * Validate an integer basis-point rate. 10000 bps == 100%, so a commission
+ * can never exceed the commission base and merchant net can never be negative.
+ */
+export function assertRateBps(value, label = 'rateBps') {
+  const rate = moneyToBigInt(value, label);
+  if (rate < 0n || rate > BPS_DENOMINATOR) {
+    throw new RangeError(`${label} must be an integer between 0 and 10000 bps (received ${rate})`);
+  }
+  return rate;
+}
+
+/**
  * Floor-rounded basis-point split. Guarantees commission + merchantNet === base.
  */
 export function calculateCommission(commissionBaseMinor, rateBps) {
   const base = moneyToBigInt(commissionBaseMinor, 'commissionBaseMinor');
-  const rate = moneyToBigInt(rateBps, 'rateBps');
+  const rate = assertRateBps(rateBps, 'rateBps');
   if (base < 0n) throw new RangeError('commissionBaseMinor must not be negative');
-  if (rate < 0n) throw new RangeError('rateBps must not be negative');
   const commission = (base * rate) / BPS_DENOMINATOR;
   const merchantNet = base - commission;
   return {
@@ -128,16 +139,16 @@ export function resolveCommissionRate({
   categoryRateBps = null,
   globalDefaultBps = GLOBAL_DEFAULT_RATE_BPS,
 } = {}) {
-  const globalRate = moneyToBigInt(globalDefaultBps, 'globalDefaultBps');
+  const globalRate = assertRateBps(globalDefaultBps, 'globalDefaultBps');
   if (partnerOverrideBps !== null && partnerOverrideBps !== undefined && partnerOverrideBps !== '') {
     return {
-      rateBps: moneyToBigInt(partnerOverrideBps, 'partnerOverrideBps').toString(),
+      rateBps: assertRateBps(partnerOverrideBps, 'partnerOverrideBps').toString(),
       rateSource: RATE_SOURCE.PARTNER_OVERRIDE,
     };
   }
   if (categoryRateBps !== null && categoryRateBps !== undefined && categoryRateBps !== '') {
     return {
-      rateBps: moneyToBigInt(categoryRateBps, 'categoryRateBps').toString(),
+      rateBps: assertRateBps(categoryRateBps, 'categoryRateBps').toString(),
       rateSource: RATE_SOURCE.CATEGORY_RATE,
     };
   }
@@ -448,12 +459,6 @@ export function planRefund({
     const selectionCash = moneyToBigInt(selection.cashRefundMinor ?? '0', 'selection.cashRefundMinor');
     if (selectionCash <= 0n) throw new RangeError('Line cash refund must be greater than zero');
 
-    const lineCash = moneyToBigInt(selection.cashRefundMinor ?? '0');
-    if (lineCash > moneyToBigInt(line.remainingCommissionMinor ?? line.commissionMinor)) {
-      // Advisory only: cash may exceed remaining commission (non-commissionable
-      // components can be refunded) — the hard cap is the payment-level cash.
-    }
-
     const base = moneyToBigInt(line.commissionBaseMinor, 'line.commissionBaseMinor');
     const commission = moneyToBigInt(line.commissionMinor, 'line.commissionMinor');
     const previousRefundedBase = moneyToBigInt(
@@ -474,6 +479,14 @@ export function planRefund({
     if (baseRefund > remainingBase) {
       throw new RangeError(
         `Commissionable base refund ${baseRefund} exceeds remaining refundable base ${remainingBase} on line ${line.id}`,
+      );
+    }
+    // Under the provisional tax-free/tip-free policy, cash refunded on a line
+    // must equal the commissionable base reversed on that line. This keeps
+    // payment-level cash and line-level refund allocations reconciled.
+    if (selectionCash !== baseRefund) {
+      throw new RangeError(
+        `Line cash refund ${selectionCash} must equal commissionable base refund ${baseRefund} on line ${line.id}`,
       );
     }
 

@@ -1,5 +1,6 @@
 import {
   aggregateAssessment,
+  assertRateBps,
   buildAssessmentLine,
   calculateCommission,
   createIdempotencyKey,
@@ -124,25 +125,66 @@ export function getJournalsForOrder(state, orderId) {
   return state.ledgerJournals.filter((j) => j.orderId === orderId);
 }
 
-/** Membership status is distinct from card and QR token status. */
-export function verificationSnapshot(state, memberId) {
+/**
+ * Membership benefits require more than a matching tier:
+ *  - Member status ACTIVE
+ *  - Membership status ACTIVE
+ *  - Today within [validFrom, validUntil]
+ * Partner POS additionally requires an ACTIVE card and ACTIVE QR token.
+ */
+export function getMembershipEntitlement(state, memberId, options = {}) {
+  const { requirePosVerification = false, now = new Date() } = options;
   const member = byId(state.members, memberId);
   const membership = member ? getMembershipForMember(state, memberId) : null;
   const card = member ? getCardForMember(state, memberId) : null;
   const token = card ? getActiveQrToken(state, card.id) : null;
+  const today = now.toISOString().slice(0, 10);
+  const memberActive = member?.status === 'ACTIVE';
+  const membershipActive = membership?.status === 'ACTIVE';
+  const dateValid = Boolean(
+    membership &&
+    (!membership.validFrom || today >= String(membership.validFrom)) &&
+    (!membership.validUntil || today <= String(membership.validUntil)),
+  );
+  const entitlementActive = Boolean(memberActive && membershipActive && dateValid);
+  const posVerificationActive = Boolean(
+    entitlementActive && card?.status === 'ACTIVE' && token?.status === 'ACTIVE',
+  );
   return {
     member,
     membership,
     card,
     token,
     tier: member ? getMemberTier(state, member) : null,
-    canTransact: Boolean(
-      member &&
-      member.status === 'ACTIVE' &&
-      membership?.status === 'ACTIVE' &&
-      card?.status === 'ACTIVE' &&
-      token?.status === 'ACTIVE',
-    ),
+    memberActive,
+    membershipActive,
+    dateValid,
+    entitlementActive,
+    posVerificationActive,
+    offersEligible: requirePosVerification ? posVerificationActive : entitlementActive,
+    reasons: [
+      !memberActive && 'member not active',
+      !membershipActive && 'membership not active',
+      !dateValid && 'membership not valid on current date',
+      requirePosVerification && card?.status !== 'ACTIVE' && 'card not active',
+      requirePosVerification && token?.status !== 'ACTIVE' && 'QR token not active',
+    ].filter(Boolean),
+  };
+}
+
+export function isMemberEntitled(state, memberId, options = {}) {
+  return getMembershipEntitlement(state, memberId, options).offersEligible;
+}
+
+/** Membership status is distinct from card and QR token status. */
+export function verificationSnapshot(state, memberId, options = {}) {
+  const entitlement = getMembershipEntitlement(state, memberId, {
+    requirePosVerification: true,
+    ...options,
+  });
+  return {
+    ...entitlement,
+    canTransact: entitlement.posVerificationActive,
   };
 }
 
@@ -276,6 +318,8 @@ export function updateTier(state, tierId, patch) {
 export function updateOffer(state, offerId, patch) {
   const offer = byId(state.memberOffers, offerId);
   if (!offer) throw new Error('Offer not found');
+  const next = { ...offer, ...patch };
+  if (next.discountType === 'PERCENT') assertRateBps(next.discountBps, 'percentage discount');
   Object.assign(offer, patch);
   return offer;
 }
@@ -287,6 +331,11 @@ export function updateOffer(state, offerId, patch) {
 export function updateBusiness(state, businessId, patch) {
   const business = getBusiness(state, businessId);
   if (!business) throw new Error('Business not found');
+  if (Object.hasOwn(patch, 'customCommissionRateBps') && patch.customCommissionRateBps !== null) {
+    if (patch.customCommissionRateBps !== '') {
+      assertRateBps(patch.customCommissionRateBps, 'partner override');
+    }
+  }
   Object.assign(business, patch);
   return business;
 }
@@ -303,12 +352,14 @@ export function reviewBusiness(state, businessId, decision) {
 export function updateCommissionCategory(state, categoryId, rateBps) {
   const category = getCommissionCategory(state, categoryId);
   if (!category) throw new Error('Commission category not found');
-  category.defaultCommissionRateBps = rateBps === '' || rateBps === null ? null : String(rateBps);
+  category.defaultCommissionRateBps = rateBps === '' || rateBps === null
+    ? null
+    : assertRateBps(rateBps, 'category rate').toString();
   return category;
 }
 
 export function setGlobalDefaultRate(state, rateBps) {
-  state.config.globalDefaultRateBps = String(rateBps);
+  state.config.globalDefaultRateBps = assertRateBps(rateBps, 'global default rate').toString();
   return state.config;
 }
 
@@ -412,7 +463,23 @@ export function submitTransaction(state, options) {
     return { ok: true, reused: true, order, payment: getSuccessfulPaymentForOrder(state, order.id) };
   }
 
-  const quote = quoteCart({ lines });
+  // A retry must reuse the frozen commercial contents of the draft. The caller
+  // may resend lines, but they cannot silently change items, quantities,
+  // discounts, rates, or the payable amount of an existing order.
+  let effectiveLines = lines;
+  if (order) {
+    const requestedMember = memberId ?? null;
+    const draftMember = order.memberId ?? null;
+    if (businessId !== order.businessId || requestedMember !== draftMember) {
+      throw new Error('Retry business/member does not match the existing draft order; start a new transaction');
+    }
+    effectiveLines = order.quoteLines ?? lines;
+  }
+
+  const quote = quoteCart({ lines: effectiveLines });
+  if (order && moneyToBigInt(quote.customerPayableMinor) !== moneyToBigInt(order.customerPayableMinor)) {
+    throw new Error('Retry cannot change the frozen customer payable amount; start a new transaction');
+  }
   const now = new Date().toISOString();
 
   if (!order) {
@@ -430,6 +497,7 @@ export function submitTransaction(state, options) {
       createdAt: now,
       idempotencyKey: intentKey,
       description,
+      quoteLines: lines.map((line) => ({ ...line })),
     };
     state.orders.push(order);
   }
@@ -620,6 +688,7 @@ export function createDraftOrder(state, { orderKind, memberId, businessId, lines
     createdAt: new Date().toISOString(),
     idempotencyKey: null,
     description,
+    quoteLines: lines.map((line) => ({ ...line })),
   };
   state.orders.push(order);
   quote.lines.forEach((quoted, index) => {
@@ -649,7 +718,13 @@ export function reconcileAllocation(state, allocationId, confirmedActualMinor) {
     throw new Error('Only allocations requiring reconciliation can be resolved');
   }
   const actual = moneyToBigInt(confirmedActualMinor);
+  const expected = moneyToBigInt(allocation.expectedAmountMinor);
   if (actual < 0n) throw new Error('Confirmed amount must not be negative');
+  if (actual > expected) throw new Error('Confirmed amount exceeds the expected allocation amount');
+  // PARTIALLY_SETTLED is not modelled. A partial amount must not be labelled SETTLED.
+  if (actual !== expected) {
+    throw new Error(`Allocation can only be SETTLED when actual equals expected (${expected}); received ${actual}`);
+  }
   allocation.allocationStatus = 'SETTLED';
   allocation.actualAmountMinor = actual.toString();
   allocation.failureReason = null;
@@ -746,11 +821,45 @@ export function executeRefund(state, { paymentId, cashRefundMinor, lineSelection
   return { refund, plan };
 }
 
+/**
+ * Only Mode 2 assessments in ACCRUED status, with no invoice and no commission
+ * reversal, can be invoiced. Mode 1 split exceptions belong to the allocation
+ * reconciliation flow, not merchant commission receivables.
+ */
+export function isAssessmentInvoiceable(state, assessment) {
+  if (!assessment) return false;
+  if (assessment.commissionStatus !== 'ACCRUED' || assessment.invoiceId) return false;
+  const payment = state.payments.find((p) => p.id === assessment.paymentId);
+  if (payment?.paymentMode !== 'MODE_2_DIRECT') return false;
+  const reversed = getAssessmentLines(state, assessment.id).some(
+    (line) => moneyToBigInt(line.cumulativeCommissionReversedMinor ?? '0') > 0n,
+  );
+  return !reversed;
+}
+
 export function generateInvoice(state, businessId, assessmentIds) {
   if (!assessmentIds.length) throw new Error('Select at least one assessment');
+  if (new Set(assessmentIds).size !== assessmentIds.length) {
+    throw new Error('Duplicate assessment selected for invoice');
+  }
   const assessments = assessmentIds.map((id) => byId(state.commissionAssessments, id));
   if (assessments.some((a) => !a)) throw new Error('Unknown assessment selected');
-  if (assessments.some((a) => a.businessId !== businessId)) throw new Error('Assessment belongs to a different business');
+  if (assessments.some((a) => a.businessId !== businessId)) {
+    throw new Error('Assessment belongs to a different business');
+  }
+  const invalid = assessments.find((a) => !isAssessmentInvoiceable(state, a));
+  if (invalid) {
+    const payment = state.payments.find((p) => p.id === invalid.paymentId);
+    if (payment?.paymentMode !== 'MODE_2_DIRECT') {
+      throw new Error('Mode 1 split assessments cannot be invoiced as merchant receivables');
+    }
+    if (invalid.invoiceId) throw new Error('Assessment has already been invoiced');
+    if (invalid.commissionStatus !== 'ACCRUED') {
+      throw new Error(`Only ACCRUED assessments can be invoiced (found ${invalid.commissionStatus})`);
+    }
+    throw new Error('Reversed assessments are not available for invoicing until the adjustment is resolved');
+  }
+
   const invoice = {
     id: nextId(state.merchantInvoices, 'invoice'),
     businessId,
@@ -771,12 +880,31 @@ export function generateInvoice(state, businessId, assessmentIds) {
 export function markInvoicePaid(state, invoiceId) {
   const invoice = byId(state.merchantInvoices, invoiceId);
   if (!invoice) throw new Error('Invoice not found');
+  if (invoice.invoiceStatus === 'PAID') {
+    throw new Error('Invoice is already PAID; duplicate payment posting prevented');
+  }
+  const alreadyPosted = state.ledgerJournals.some(
+    (journal) => journal.orderId === invoice.id && journal.memo.includes('invoice payment'),
+  );
+  if (alreadyPosted) throw new Error('Invoice payment journal already posted; duplicate prevented');
+
   invoice.invoiceStatus = 'PAID';
   invoice.paidAt = new Date().toISOString();
   invoice.assessmentIds.forEach((id) => {
     const assessment = byId(state.commissionAssessments, id);
-    if (assessment) assessment.commissionStatus = 'PAID';
+    if (assessment && ['INVOICED', 'ACCRUED'].includes(assessment.commissionStatus)) {
+      assessment.commissionStatus = 'PAID';
+    }
   });
+
+  makeJournal(
+    state,
+    invoice.id,
+    'Mode 2 invoice payment — simulated bank receipt',
+    { account: 'Simulated Bank / Cash', amountMinor: invoice.totalCommissionMinor },
+    [{ account: 'Merchant Commission Receivable', amountMinor: invoice.totalCommissionMinor }],
+  );
+  invoice.paymentJournalId = state.ledgerJournals[state.ledgerJournals.length - 1].id;
   return invoice;
 }
 
@@ -800,8 +928,16 @@ export function computeAdminMetrics(state) {
   const awaitingSplit = sumMoney(
     state.paymentAllocations.filter((a) => a.allocationStatus !== 'SETTLED' && a.beneficiaryType === 'VOID').map((a) => a.expectedAmountMinor),
   );
+  // Merchant commission receivables are Mode 2 direct-payment assessments only.
+  // Mode 1 split allocation exceptions are reported in awaitingSplit and
+  // reconciliationCount, never as merchant commission receivables.
+  const mode2PaymentIds = new Set(
+    state.payments.filter((p) => p.paymentMode === 'MODE_2_DIRECT').map((p) => p.id),
+  );
   const receivables = sumMoney(
-    state.commissionAssessments.filter((a) => ['ACCRUED', 'INVOICED'].includes(a.commissionStatus)).map((a) => a.commissionMinor),
+    state.commissionAssessments
+      .filter((a) => ['ACCRUED', 'INVOICED'].includes(a.commissionStatus) && mode2PaymentIds.has(a.paymentId))
+      .map((a) => a.commissionMinor),
   );
   const reconciliation = state.paymentAllocations.filter(
     (a) => a.allocationStatus === 'RECONCILIATION_REQUIRED',

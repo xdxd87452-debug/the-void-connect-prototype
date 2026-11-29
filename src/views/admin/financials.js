@@ -1,4 +1,4 @@
-import { bind, bindChange, checked, esc, fieldValue } from '../../components/dom.js';
+import { bind, bindChange, bindInput, checked, esc, fieldValue } from '../../components/dom.js';
 import { formatMoney, moneyToBigInt, sumMoney } from '../../calculator.js';
 import { statusBadge } from '../../components/status-badges.js';
 import {
@@ -16,6 +16,7 @@ import { money, pageHead } from '../shared.js';
 
 let tab = 'ORDERS';
 let refundPaymentId = null;
+let refundRequestedCash = null;
 
 const getAllocationStatusLabel = (a) =>
   `${a.beneficiaryType} · expected ${a.expectedAmountMinor} · actual ${a.actualAmountMinor}`;
@@ -154,46 +155,107 @@ function refundFormMarkup(ctx) {
   `;
 }
 
+const lineRemainingBase = (line) => moneyToBigInt(line?.remainingCommissionBaseRefundableMinor ?? '0');
+
+function eligibleRefundLines(state, payment) {
+  const assessment = getAssessmentForOrder(state, payment.orderId);
+  if (!assessment) return [];
+  return getAssessmentLines(state, assessment.id).filter((line) => lineRemainingBase(line) > 0n);
+}
+
+/**
+ * Distribute a cash refund across selected lines, capped by each line's
+ * remaining commissionable base. Under the tax-free/tip-free policy cash and
+ * base reversal are the same number, so totals always reconcile.
+ */
+function distributeRefund(lines, requestedCash, selectedIds = null) {
+  const eligible = lines.filter((line) =>
+    lineRemainingBase(line) > 0n && (!selectedIds || selectedIds.has(line.id)),
+  );
+  const totalCapacity = eligible.reduce((acc, line) => acc + lineRemainingBase(line), 0n);
+  let target = moneyToBigInt(requestedCash ?? '0');
+  if (target < 0n) target = 0n;
+  if (target > totalCapacity) target = totalCapacity;
+
+  const allocations = new Map(eligible.map((line) => [line.id, 0n]));
+  let remaining = target;
+  let capacity = totalCapacity;
+  let guard = 0;
+  while (remaining > 0n && capacity > 0n && guard < 12) {
+    guard += 1;
+    let assignedThisPass = 0n;
+    for (const line of eligible) {
+      const cap = lineRemainingBase(line);
+      const current = allocations.get(line.id);
+      if (current >= cap) continue;
+      const share = (remaining * cap) / capacity;
+      const give = share > cap - current ? cap - current : share;
+      allocations.set(line.id, current + give);
+      assignedThisPass += give;
+    }
+    remaining -= assignedThisPass;
+    if (assignedThisPass === 0n) break;
+    capacity = eligible.reduce((acc, line) => acc + (lineRemainingBase(line) - allocations.get(line.id)), 0n);
+  }
+  // Place any sub-unit rounding remainder on lines that still have capacity so
+  // the distributed total exactly matches the requested cash amount.
+  for (const line of eligible) {
+    if (remaining <= 0n) break;
+    const cap = lineRemainingBase(line);
+    const current = allocations.get(line.id);
+    if (current < cap) {
+      allocations.set(line.id, current + 1n);
+      remaining -= 1n;
+    }
+  }
+
+  const cash = eligible.reduce((acc, line) => acc + allocations.get(line.id), 0n);
+  return { cash, allocations };
+}
+
 function refundLinesMarkup(ctx, payment) {
   const { state } = ctx;
-  const order = getOrder(state, payment.orderId);
   const assessment = getAssessmentForOrder(state, payment.orderId);
-  const lines = assessment ? getAssessmentLines(state, assessment.id) : [];
-  const remainingCash = moneyToBigInt(payment.remainingRefundableMinor ?? '0');
-  const totalBase = lines.reduce((acc, l) => acc + moneyToBigInt(l.remainingCommissionBaseRefundableMinor ?? '0'), 0n);
-  let allocated = 0n;
-  const cashDefaults = lines.map((line, index) => {
-    if (index === lines.length - 1) return remainingCash - allocated;
-    const lineBase = moneyToBigInt(line.remainingCommissionBaseRefundableMinor ?? '0');
-    const share = totalBase > 0n ? (remainingCash * lineBase) / totalBase : 0n;
-    allocated += share;
-    return share;
-  });
+  const allLines = assessment ? getAssessmentLines(state, assessment.id) : [];
+  if (!allLines.length) return '<p class="text-danger">No commission assessment lines available for this payment.</p>';
 
-  if (!lines.length) return '<p class="text-danger">No commission assessment lines available for this payment.</p>';
+  const eligible = allLines.filter((line) => lineRemainingBase(line) > 0n);
+  const exhausted = allLines.filter((line) => lineRemainingBase(line) === 0n);
+  const requested = refundRequestedCash ?? payment.remainingRefundableMinor ?? '0';
+  const distribution = distributeRefund(eligible, requested);
 
   return `
     <div class="notice notice--warning" style="margin-bottom:12px">
       <strong>Remaining cash refundable: ${money(state, payment.remainingRefundableMinor)}</strong>
-      Cash allocations must reconcile exactly with the payment-level cash amount. Commissionable base is validated independently per line.
+      Cash and commissionable base are equal on every line under the tax-free/tip-free demo policy. Line values are capped at each line's remaining refundable base.
     </div>
     <div class="form-grid">
       <div class="field">
         <label class="field__label" for="cash-total">Total cash refund (minor units)</label>
-        <input class="input tabular" id="cash-total" name="cashTotal" value="${esc(payment.remainingRefundableMinor)}" />
+        <input class="input tabular" id="cash-total" name="cashTotal" value="${esc(distribution.cash.toString())}" max="${esc(payment.remainingRefundableMinor)}" data-action="refund-cash-total" />
       </div>
       <div class="table-wrap">
         <table class="data-table">
           <thead><tr><th>Select</th><th>Line</th><th class="num">Remaining base</th><th class="num">Cumulative reversed</th><th class="num">Cash allocation</th><th class="num">Base reversal</th></tr></thead>
           <tbody>
-            ${lines.map((line, index) => `
+            ${eligible.map((line) => `
               <tr>
-                <td><input type="checkbox" name="select-${esc(line.id)}" checked aria-label="Select line ${esc(line.id)}" /></td>
+                <td><input type="checkbox" name="select-${esc(line.id)}" data-action="refund-line-select" data-id="${esc(line.id)}" checked aria-label="Select line ${esc(line.id)}" /></td>
                 <td class="mini-label">${esc(line.id)}</td>
                 <td class="num tabular">${money(state, line.remainingCommissionBaseRefundableMinor)}</td>
                 <td class="num tabular">${money(state, line.cumulativeCommissionReversedMinor)}</td>
-                <td><input class="input tabular" name="cash-${esc(line.id)}" value="${esc(cashDefaults[index].toString())}" style="max-width:120px" aria-label="Cash refund for ${esc(line.id)}" /></td>
-                <td><input class="input tabular" name="base-${esc(line.id)}" value="${esc(line.remainingCommissionBaseRefundableMinor)}" style="max-width:120px" aria-label="Commissionable base refund for ${esc(line.id)}" /></td>
+                <td><input class="input tabular" name="cash-${esc(line.id)}" value="${esc((distribution.allocations.get(line.id) ?? 0n).toString())}" max="${esc(line.remainingCommissionBaseRefundableMinor)}" style="max-width:120px" data-action="refund-line-cash" data-id="${esc(line.id)}" aria-label="Cash refund for ${esc(line.id)}" /></td>
+                <td><input class="input tabular" name="base-${esc(line.id)}" value="${esc((distribution.allocations.get(line.id) ?? 0n).toString())}" style="max-width:120px" readonly aria-label="Commissionable base refund for ${esc(line.id)}" /></td>
+              </tr>
+            `).join('')}
+            ${exhausted.map((line) => `
+              <tr style="opacity:0.55">
+                <td><input type="checkbox" disabled aria-label="Line ${esc(line.id)} fully refunded" /></td>
+                <td class="mini-label">${esc(line.id)}</td>
+                <td class="num tabular">0</td>
+                <td class="num tabular">${money(state, line.cumulativeCommissionReversedMinor)}</td>
+                <td class="num muted">fully refunded</td>
+                <td class="num muted">0</td>
               </tr>
             `).join('')}
           </tbody>
@@ -285,30 +347,87 @@ export function mount(ctx, root) {
       ctx.commit((state) => reconcileAllocation(state, target.dataset.id, input?.value ?? '0'), 'Allocation resolved to SETTLED', 'success');
     } catch (error) { ctx.toast(error.message, 'error'); }
   });
+  const currentRefundPayment = () => byId(ctx.state.payments, refundPaymentId);
+  const safeBigInt = (value) => {
+    try { return moneyToBigInt(value); } catch { return null; }
+  };
+  const selectedLineIds = () => {
+    const ids = new Set();
+    root.querySelectorAll('[data-action="refund-line-select"]').forEach((box) => {
+      if (box.checked) ids.add(box.dataset.id);
+    });
+    return ids;
+  };
+  const applyDistribution = () => {
+    const payment = currentRefundPayment();
+    if (!payment) return;
+    const lines = eligibleRefundLines(ctx.state, payment);
+    const requested = safeBigInt(refundRequestedCash ?? fieldValue(root, 'cashTotal'));
+    const distribution = distributeRefund(lines, requested ?? '0', selectedLineIds());
+    const totalInput = root.querySelector('[name="cashTotal"]');
+    if (totalInput) totalInput.value = distribution.cash.toString();
+    lines.forEach((line) => {
+      const value = (distribution.allocations.get(line.id) ?? 0n).toString();
+      const cashInput = root.querySelector(`[name="cash-${line.id}"]`);
+      const baseInput = root.querySelector(`[name="base-${line.id}"]`);
+      if (cashInput) cashInput.value = value;
+      if (baseInput) baseInput.value = value;
+    });
+  };
+
   bindChange(root, 'refund-payment', (event) => {
     refundPaymentId = event.target.value || null;
+    refundRequestedCash = currentRefundPayment()?.remainingRefundableMinor ?? null;
     refresh();
+  });
+  bindInput(root, 'refund-cash-total', () => {
+    const raw = fieldValue(root, 'cashTotal');
+    if (safeBigInt(raw) === null) return;
+    refundRequestedCash = raw;
+    applyDistribution();
+  });
+  bindChange(root, 'refund-line-select', applyDistribution);
+  bindInput(root, 'refund-line-cash', (event) => {
+    const line = getAssessmentLines(
+      ctx.state,
+      getAssessmentForOrder(ctx.state, currentRefundPayment()?.orderId)?.id,
+    ).find((item) => item.id === event.target.dataset.id);
+    const entered = safeBigInt(event.target.value);
+    if (!line || entered === null) return;
+    const cap = lineRemainingBase(line);
+    const capped = entered < 0n ? 0n : entered > cap ? cap : entered;
+    event.target.value = capped.toString();
+    const baseInput = root.querySelector(`[name="base-${event.target.dataset.id}"]`);
+    if (baseInput) baseInput.value = capped.toString();
+    const ids = selectedLineIds();
+    const total = sumMoney(
+      [...ids].map((id) => root.querySelector(`[name="cash-${id}"]`)?.value ?? '0'),
+    );
+    refundRequestedCash = total;
+    const totalInput = root.querySelector('[name="cashTotal"]');
+    if (totalInput) totalInput.value = total;
   });
   bind(root, 'execute-refund', () => {
     try {
-      const payment = byId(ctx.state.payments, refundPaymentId);
+      const payment = currentRefundPayment();
       if (!payment) throw new Error('Select a payment first');
-      const assessment = getAssessmentForOrder(ctx.state, payment.orderId);
-      const lines = getAssessmentLines(ctx.state, assessment.id);
-      const lineSelections = lines
+      const lineSelections = eligibleRefundLines(ctx.state, payment)
         .filter((line) => checked(root, `select-${line.id}`))
         .map((line) => ({
           commissionAssessmentLineId: line.id,
           cashRefundMinor: fieldValue(root, `cash-${line.id}`),
           commissionableBaseRefundMinor: fieldValue(root, `base-${line.id}`),
         }));
+      if (!lineSelections.length) throw new Error('Select at least one refundable line');
+      const cashRefundMinor = sumMoney(lineSelections.map((line) => line.cashRefundMinor));
       const result = ctx.mutate((state) => executeRefund(state, {
         paymentId: payment.id,
-        cashRefundMinor: fieldValue(root, 'cashTotal'),
+        cashRefundMinor,
         lineSelections,
         note: fieldValue(root, 'refundNote'),
       }));
       ctx.toast(`Refund executed: ${formatMoney(result.refund.cashRefundMinor, ctx.state.config.currency)} cash, ${formatMoney(result.refund.totalCommissionReversedMinor, ctx.state.config.currency)} commission reversed`, 'success');
+      refundRequestedCash = null;
       ctx.rerender();
     } catch (error) {
       ctx.toast(error.message, 'error');

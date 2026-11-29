@@ -59,7 +59,7 @@ export function render(ctx) {
                           <option value="PERCENT" ${offer.discountType === 'PERCENT' ? 'selected' : ''}>Percent</option>
                           <option value="FIXED" ${offer.discountType === 'FIXED' ? 'selected' : ''}>Fixed</option>
                         </select>
-                        <input class="input tabular" name="value-${esc(offer.id)}" value="${esc(offer.discountType === 'PERCENT' ? offer.discountBps : offer.discountValueMinor)}" style="max-width:110px" aria-label="Discount value for ${esc(offer.label)}" />
+                        <input class="input tabular" name="value-${esc(offer.id)}" ${offer.discountType === 'PERCENT' ? 'type="number" min="0" max="10000" step="1"' : 'inputmode="numeric"'} value="${esc(offer.discountType === 'PERCENT' ? offer.discountBps : offer.discountValueMinor)}" style="max-width:110px" aria-label="Discount value for ${esc(offer.label)}" />
                         <span class="mini-label">${offer.discountType === 'PERCENT' ? 'bps' : 'minor'}</span>
                       </div>
                     </td>

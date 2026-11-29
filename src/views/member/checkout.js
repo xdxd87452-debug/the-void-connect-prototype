@@ -1,4 +1,4 @@
-import { bind, bindChange, checked, emptyState, esc, fieldValue } from '../../components/dom.js';
+import { bind, bindChange, bindInput, checked, emptyState, esc, fieldValue } from '../../components/dom.js';
 import { statusBadge } from '../../components/status-badges.js';
 import {
   createDraftOrder,
@@ -96,7 +96,13 @@ export function render(ctx) {
                     </select>
                     <p class="hint tabular">Simulated provider fee: ${money(state, fee)} — never silently changes the beneficiary split.</p>
                   </div>
-                  <label class="checkbox"><input type="checkbox" name="apply-offer" data-action="apply-offer" ${formState.applyOffer ? 'checked' : ''} /> Apply eligible member offer (${prepared.appliedOffers.length ? esc(prepared.appliedOffers.join(', ')) : 'none available'})</label>
+                  ${!prepared.entitlement.offersEligible ? `
+                    <div class="notice notice--warning">
+                      <strong>No active membership benefits</strong>
+                      Member offers are unavailable (${esc(prepared.entitlement.reasons.join(', ') || 'not eligible')}). The purchase can still proceed without benefits.
+                    </div>
+                  ` : ''}
+                  <label class="checkbox"><input type="checkbox" name="apply-offer" data-action="apply-offer" ${formState.applyOffer ? 'checked' : ''} ${prepared.entitlement.offersEligible ? '' : 'disabled'} /> Apply eligible member offer (${prepared.appliedOffers.length ? esc(prepared.appliedOffers.join(', ')) : 'none available'})</label>
                   ${formState.mode === 'MODE_1_SPLIT' ? `<label class="checkbox"><input type="checkbox" name="simulate-failure" data-action="simulate-failure" ${formState.simulateFailure ? 'checked' : ''} /> Simulate merchant allocation failure (reconciliation required)</label>` : ''}
                 </div>
               </div>
@@ -130,9 +136,12 @@ export function mount(ctx, root) {
     if (host) host.innerHTML = breakdownMarkup(ctx, root);
   };
 
-  bind(root, 'cart-qty', (event, target) => {
+  bindInput(root, 'cart-qty', (event, target) => {
     try {
-      const qty = Number(target.value);
+      const raw = String(target.value).trim();
+      if (!/^\d+$/.test(raw)) return;
+      const qty = Number(raw);
+      if (!Number.isSafeInteger(qty) || qty < 1) return;
       ctx.commit((state) => updateCartQuantity(state, target.dataset.id, qty));
       refresh();
     } catch (error) { ctx.toast(error.message, 'error'); }
